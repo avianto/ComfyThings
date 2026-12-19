@@ -7,14 +7,20 @@ or with uv (to include numpy/fpzip pixel parity tests):
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+import contextlib
 import ctypes
 import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import tracemalloc
@@ -435,6 +441,180 @@ class TestPngBandedParity(unittest.TestCase):
             bad[0, 0, 0] = np.nan
             with self.assertRaises(ct.CTError):
                 ct._ct_write_rgb_png(Path(tmp) / "nan.png", bad, meta, wf, api, b"x", prov)
+
+
+HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+WIDTH, HEIGHT, FPS = 64, 48, 8.0
+FIELD_FORMATS = {"long": "q", "int": "i", "uint": "I", "ushort": "H", "ubyte": "B", "float": "f"}
+
+
+def _history_blob(**fields) -> bytes:
+    scalars, strings = {}, {}
+    for name, value in fields.items():
+        index, field_type = ct._CT_HISTORY_COMPILED[name][:2]
+        if field_type == "string":
+            strings[index] = value
+        else:
+            scalars[index] = (FIELD_FORMATS[field_type], value)
+    return _build_flat_table(scalars, strings)
+
+
+def _tensor_reference(tensor_id=None) -> bytes:
+    scalars = {5: ("i", WIDTH), 6: ("i", HEIGHT)}
+    if tensor_id is not None:
+        scalars[8] = ("q", tensor_id)
+    return _build_flat_table(scalars)
+
+
+def _frame_pixels(number: int):
+    rng = np.random.default_rng(number)
+    return rng.uniform(-0.9, 0.9, size=(HEIGHT, WIDTH, 3)).astype(np.float32)
+
+
+def _write_project(path: Path, *, images: int = 0, frames: int = 0, empty_first_slot: bool = False) -> None:
+    """Create a small Draw Things project; frames form one clip with audio."""
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE tensorhistorynode (__pk0 INT, __pk1 INT, p BLOB, PRIMARY KEY (__pk0, __pk1));
+        CREATE TABLE tensordata (__pk0 INT, __pk1 INT, __pk2 INT, p BLOB, PRIMARY KEY (__pk0, __pk1, __pk2));
+        CREATE TABLE texthistorynode (__pk0 INT, __pk1 INT, p BLOB);
+        CREATE TABLE clip (__pk0 INTEGER PRIMARY KEY, p BLOB);
+        CREATE TABLE tensors (name TEXT PRIMARY KEY, format INT, datatype INT, dim BLOB, data BLOB);
+    """)
+    for number in range(images + frames):
+        history = {
+            "lineage": 1, "logical_time": number, "start_width": 1, "start_height": 1,
+            "seed": 100 + number, "steps": 8, "guidance_scale": 5.0, "strength": 1.0,
+            "model": "sd_xl_base_1.0_f16.ckpt", "sampler": 1, "text_prompt": "a cat",
+            "negative_text_prompt": "", "wall_clock": 1_700_000_000_000_000 + number * 1_000_000,
+        }
+        if number >= images:
+            history.update(clip_id=1, index_in_a_clip=number - images)
+        if empty_first_slot:
+            history.update(reason=1, target_image_width=WIDTH, target_image_height=HEIGHT,
+                           original_image_width=WIDTH, original_image_height=HEIGHT)
+            conn.execute("INSERT INTO tensordata VALUES (1, ?, 0, ?)", (number, _tensor_reference()))
+        conn.execute("INSERT INTO tensorhistorynode VALUES (1, ?, ?)", (number, _history_blob(**history)))
+        conn.execute("INSERT INTO tensordata VALUES (1, ?, ?, ?)",
+                     (number, int(empty_first_slot), _tensor_reference(number + 1)))
+        conn.execute("INSERT INTO tensors VALUES (?, 1, 16384, x'', ?)",
+                     (f"tensor_history_{number + 1}", fpzip.compress(_frame_pixels(number)[None], order="C")))
+    if frames:
+        sample_count = int(frames / FPS * 48000)
+        audio = np.sin(np.arange(2 * sample_count, dtype=np.float32) / 20).reshape(2, sample_count)
+        conn.execute("INSERT INTO tensors VALUES ('audio_7', 1, 16384, ?, ?)",
+                     (struct.pack("<12i", 2, sample_count, *([0] * 10)), fpzip.compress(audio, order="C")))
+        conn.execute("INSERT INTO clip VALUES (1, ?)", (_build_flat_table({
+            0: ("q", 1), 1: ("i", frames), 2: ("d", FPS), 3: ("i", WIDTH), 4: ("i", HEIGHT), 5: ("q", 7)}),))
+    conn.commit()
+    conn.close()
+
+
+@unittest.skipUnless(HAS_NUMPY and HAS_FPZIP, "numpy and fpzip are required")
+class TestEndToEndExport(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.database = self.root / "project.sqlite3"
+        self.output = self.root / "out"
+
+    def export(self, *options):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(self.database), str(self.output),
+             "--offline", "--no-progress", *options],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_images_export_and_resume(self):
+        _write_project(self.database, images=2)
+        self.export("--images-only")
+        self.assertEqual(len(list(self.output.glob("*.png"))), 2)
+        self.assertIn("Previously exported files skipped: 2", self.export("--images-only"))
+
+    def test_parallel_jobs_export_every_image(self):
+        _write_project(self.database, images=6)
+        self.export("--images-only", "--jobs", "2")
+        self.assertEqual(len(list(self.output.glob("*.png"))), 6)
+
+    def test_empty_first_slot_image_is_recovered(self):
+        _write_project(self.database, images=1, empty_first_slot=True)
+        self.export("--images-only")
+        self.assertEqual(len(list(self.output.glob("*.png"))), 1)
+
+    def test_dead_parallel_worker_still_reaches_summary(self):
+        _write_project(self.database, images=3)
+
+        class DeadPool:
+            def __init__(self, **_options):
+                pass
+
+            def submit(self, *_job):
+                future = Future()
+                future.set_exception(BrokenProcessPool("worker died"))
+                return future
+
+            def shutdown(self, **_options):
+                pass
+
+        stdout = io.StringIO()
+        with mock.patch.object(ct, "_CT_ProcessPoolExecutor", DeadPool), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            exit_code = ct.ct_main([str(self.database), str(self.output), "--offline",
+                                    "--no-progress", "--images-only", "--jobs", "2"])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("Errors: 3", stdout.getvalue())
+        self.assertEqual(list(self.output.glob("*.ctpart")), [])
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_default_options_export_video_with_audio(self):
+        _write_project(self.database, frames=6)
+        self.export()
+        videos = list(self.output.rglob("*.mp4"))
+        self.assertEqual(len(videos), 1)
+        streams = ct._ct_ffprobe(videos[0])["streams"]
+        self.assertEqual(sorted(stream["codec_type"] for stream in streams), ["audio", "video"])
+        self.assertIn("Previously exported MP4 files reused: 1", self.export())
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_lossless_video_keeps_16_bits_when_8_bit_frames_are_exported(self):
+        _write_project(self.database, frames=6)
+        self.export("--videos-only", "--video-quality", "lossless", "--video-export-frames")
+        video = next(self.output.rglob("*.mkv"))
+        decoded = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(video), "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"],
+            capture_output=True, check=True).stdout
+        expected = b"".join(
+            band for number in range(6) for band in ct._ct_mp4_rgb48_rows(_frame_pixels(number)))
+        self.assertTrue(decoded == expected, "lossless video differs from the 16-bit source")
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_remux_replaces_informational_workflow(self):
+        def node(number, kind):
+            return {"id": number, "type": kind}
+
+        old = {"workflow": json.dumps({"nodes": [node(1, "Note")], "links": []}), "prompt": "{}"}
+        new = {
+            "workflow": json.dumps({"nodes": [node(1, "CreateVideo"), node(2, "SaveVideo")],
+                                    "links": [[1, 1, 0, 2, 0, "VIDEO"]]}),
+            "prompt": json.dumps({"1": {"class_type": "CreateVideo", "inputs": {}}}),
+        }
+        for extension in ("mp4", "mkv"):
+            with self.subTest(extension=extension):
+                video = self.root / f"clip.{extension}"
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=8:duration=1",
+                     "-metadata", "workflow=" + old["workflow"], "-metadata", "prompt=" + old["prompt"],
+                     "-metadata", "title=Keep me",
+                     *(["-movflags", "use_metadata_tags"] if extension == "mp4" else []), str(video)],
+                    check=True)
+                status = ct._ct_video_remux_workflow(
+                    video, new, "ffmpeg", "ffprobe", original_metadata=old)
+                self.assertEqual(status, "workflow-upgraded")
+                info = ct._ct_ffprobe(video)
+                self.assertTrue(ct._ct_video_metadata_check(info, new))
+                self.assertEqual(ct._ct_video_tags(info)["title"], "Keep me")
 
 
 if __name__ == "__main__":

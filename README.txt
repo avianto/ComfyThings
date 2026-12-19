@@ -565,7 +565,9 @@ ambiguous matches, unreadable metadata, and other reasons.
 
 An export directory already contains files. ComfyThings can verify and resume compatible exports,
 but it may reject files that don't match the expected source or settings. Use a fresh destination
-if you want an independent conversion rather than a continuation of an earlier one.
+if you want an independent conversion rather than a continuation of an earlier one. SDXL base
+images exported before --jobs and --offline were added use an older workflow and cannot be
+resumed; export those projects to a new directory.
 
 ComfyThings v1.02 · macOS · Draw Things project .sqlite3 to ComfyUI-ready PNGs
 and workflow-bearing videos

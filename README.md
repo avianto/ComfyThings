@@ -391,7 +391,7 @@ If the video has no useful generation metadata and you don't have its matching w
 
 **An existing video cannot be updated.** The optional embedding command needs a matching workflow PNG containing usable metadata. The terminal's **Videos not updated** section explains missing matches, ambiguous matches, unreadable metadata, and other reasons.
 
-**An export directory already contains files.** ComfyThings can verify and resume compatible exports, but it may reject files that don't match the expected source or settings. Use a fresh destination if you want an independent conversion rather than a continuation of an earlier one.
+**An export directory already contains files.** ComfyThings can verify and resume compatible exports, but it may reject files that don't match the expected source or settings. Use a fresh destination if you want an independent conversion rather than a continuation of an earlier one. SDXL base images exported before `--jobs` and `--offline` were added use an older workflow and cannot be resumed; export those projects to a new directory.
 
 ---
 

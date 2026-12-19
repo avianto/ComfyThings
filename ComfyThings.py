@@ -1623,15 +1623,14 @@ def _ct_validate_export(path, expected, dims, depth, metadata, workflow, api,
 
 
 def _ct_is_workflow_metadata_refresh(path, previous, expected, dims, depth,
-                                     metadata, clip_info, history_blob, scan=None):
+                                     metadata, clip_info, history_blob):
     """Distinguish an intact, out-of-date CT workflow from a damaged PNG."""
     try:
         if (not isinstance(previous, dict) or previous == expected or
                 (previous.get('workflow_fingerprint') == expected.get('workflow_fingerprint') and
                  previous.get('workflow_policy') == expected.get('workflow_policy'))):
             return False
-        if scan is None:
-            scan = scan_png(path)  # checks PNG CRC, dimensions and IEND
+        scan = scan_png(path)  # checks PNG CRC, dimensions and IEND
         if scan['dims'] != dims:
             return False
         ihdr = scan.get('ihdr')
@@ -1880,18 +1879,8 @@ def _ct_publish_temp(temp_path, destination, repair=False, *, sync_dirs=None):
             _ct_sync_dir(temp_path.parent)
 
 
-_CT_LIGHT_HISTORY_FIELDS = (
-    'wall_clock', 'clip_id', 'index_in_a_clip', 'seed', 'model',
-    'start_width', 'start_height', 'tensor_id', 'generated', 'reason',
-)
-
-
 def _ct_collect_history(conn, progress=None):
-    """Isolate broken history entries so other generations can still export.
-
-    Extracts only lightweight fields needed for sorting/preflight; full 115-field
-    dictionaries are parsed lazily on export to cut RAM usage sharply on large DBs.
-    """
+    """Isolate broken history entries so other generations can still export."""
     results, errors = [], []
     scanned = 0
     for lineage, logical, blob in conn.execute(
@@ -1908,8 +1897,7 @@ def _ct_collect_history(conn, progress=None):
                 raise CTError('generated-image entry has invalid model or seed')
             wall_clock = tbl.get('wall_clock', _CT_HISTORY_COMPILED)
             unix_us, ts_kind = _ct_history_timestamp_us(wall_clock)
-            light = {name: tbl.get(name, _CT_HISTORY_COMPILED) for name in _CT_LIGHT_HISTORY_FIELDS}
-            results.append((unix_us, lineage, logical, ts_kind, blob, light))
+            results.append((unix_us, lineage, logical, ts_kind, blob, tbl.dump()))
         except Exception as exc:
             errors.append((lineage, logical, str(exc)))
     if progress is not None:
@@ -3967,9 +3955,6 @@ class ModelResolutionError(ValueError): pass
 
 # Resolution is per distinct historical filename. Only filename-derived
 # search strings leave the machine; no image/prompt/DB contents are transmitted.
-from urllib.error import HTTPError as _CT_HTTPError, URLError as _CT_URLError
-from urllib.parse import urlencode as _ct_urlencode
-from urllib.request import Request as _CT_Request, urlopen as _ct_urlopen
 
 _CT_CIVITAI_API = 'https://civitai.com/api/v1/models'
 _CT_CIVITAI_TIMEOUT = 7
@@ -6151,9 +6136,10 @@ def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
     try:
         meta_entries = _ct_workflow_metadata_dict(metadata)
         meta_file = _ct_write_ffmetadata_file(video.parent, meta_entries)
+        # FFmpeg keeps the first value of a tag, so the new metadata must be mapped first.
         command = [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
                    '-i', str(video.resolve()), '-f', 'ffmetadata', '-i', str(meta_file),
-                   '-map', '0', '-map_metadata', '0', '-map_metadata', '1',
+                   '-map', '0', '-map_metadata', '1', '-map_metadata', '0',
                    '-map_chapters', '0', '-c', 'copy']
         if video.suffix.casefold() in ('.mp4', '.mov'):
             command += ['-movflags', '+faststart+use_metadata_tags']
@@ -6991,7 +6977,7 @@ def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
     work_dir.mkdir(parents=True, exist_ok=True)
     pattern = (_ct_mp4_existing_frames(existing_frames_dir, rows, clip, dbname, utc, filename_prefix,
                                        require_16bit=(spec['input_bits'] == 16),
-                                       trusted_paths=trusted_frames)
+                                       trusted_paths=None if spec['input_bits'] == 16 else trusted_frames)
                if existing_frames_dir.is_dir() else None)
     audio_path = None
     temp_audio = None
@@ -7061,6 +7047,7 @@ def _ct_worker_render_png(job):
     temp = _ct_Path(temp_path)
     try:
         pixels = _ct_decode_pixels(_CT_WORKER_CONN, tensor_id, width, height)
+        temp.unlink()  # the writer only creates new files; the parent reserved this name
         _ct_write_rgb_png(temp, pixels, meta, workflow, api, blob, provenance,
                           bit_depth, png_filter, compression_level,
                           output_fd=None, clip_info=clip_info,
@@ -7549,7 +7536,6 @@ def ct_main(argv=None):
                 foreign_cache = {}
                 text_cache = {}
                 trusted_frames = set()
-                cached_video_workflows = {}
                 sync_dirs = set()
                 resolver = _CTModelResolver(offline=(a.offline or a.dry_run))
                 if not resolver.offline and records:
@@ -7565,6 +7551,50 @@ def ct_main(argv=None):
                         progress.message(f'    ERROR: invalid history record lineage={lin} '
                                          f'logical_time={logical}: {reason}', error=True)
                 pending_parallel = []
+
+                def finish_parallel(item):
+                    nonlocal exported, failed, images_exported, frames_exported, workflows_exported, refreshed, repaired
+                    (future, temp, candidate, repair, metadata_refresh, record_key, seed, output_kind, cid,
+                     video_workflow_kind, notes, lineage, logical) = item
+                    try:
+                        result = future.result()
+                        if not result['ok']:
+                            raise CTError(result['error'])
+                        if result['timestamp_warning']:
+                            progress.message('    WARNING: timestamp update failed: ' + result['timestamp_warning'], error=True)
+                        if repair:
+                            current = _ct_provenance_in_file(candidate) or {}
+                            if not _ct_record_key_matches(current, record_key):
+                                raise CTError('damaged export changed during repair; refusing replacement')
+                        _ct_publish_temp(temp, candidate, repair=repair, sync_dirs=sync_dirs)
+                    except Exception as exc:
+                        temp.unlink(missing_ok=True)
+                        failed += 1
+                        diagnostics.append((f'Image lineage={lineage} logical_time={logical}', str(exc)))
+                        if a.verbose:
+                            progress.message(f'    ERROR: {exc}', error=True)
+                        progress.advance('error', 'Failed image')
+                        return
+                    exported += 1
+                    if video_workflow_kind:
+                        video_workflows_by_clip[cid] = video_workflow_kind
+                    if output_kind == 'workflow':
+                        workflows_exported += 1
+                    elif output_kind == 'frame':
+                        frames_exported += 1
+                        videos_exported.add(cid)
+                        trusted_frames.add(candidate)
+                    else:
+                        images_exported += 1
+                    if repair:
+                        if metadata_refresh:
+                            refreshed += 1
+                        else:
+                            repaired += 1
+                    if a.verbose and notes:
+                        progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
+                    progress.advance('saved', f'seed {seed}: exported')
+
                 use_parallel = (a.jobs > 1 and not a.dry_run and len(records) > 1)
                 pool = (_CT_ProcessPoolExecutor(max_workers=a.jobs,
                                                  initializer=_ct_worker_init,
@@ -7572,10 +7602,8 @@ def ct_main(argv=None):
                         if use_parallel else None)
                 try:
                     for i, (row, output_kind) in enumerate(records, 1):
-                        unix_us, lineage, logical, ts_kind, blob, _light_h = row
+                        unix_us, lineage, logical, ts_kind, blob, h = row
                         try:
-                            # Lazily decode the full 115-field dict only for exported records.
-                            h = CTFlatTable(blob).dump()
                             stamp = _ct_dt_from_epoch_us(unix_us, a.utc)
                             stem = a.filename_prefix + '_' + stamp.strftime('%Y%m%d_%H%M%S_%f')
                             record_key = {
@@ -7616,15 +7644,6 @@ def ct_main(argv=None):
                             workflow, api = _ct_polish_workflow(
                                 workflow, api, architecture_aware=(clip is None))
                             workflow, api = _ct_apply_filename_prefix(workflow, api, a.filename_prefix)
-                            if (clip is not None and h['index_in_a_clip'] == 0
-                                    and cid not in cached_video_workflows):
-                                try:
-                                    wf_payload = _ct_video_metadata_payload(workflow, api)
-                                    wf_payload.update(_ct_video_source_from_database(
-                                        meta, clip, blob, a.database.name, h, resolution))
-                                    cached_video_workflows[cid] = (wf_payload, video_workflow_kind)
-                                except Exception:
-                                    pass
                             if notes:
                                 noticed += 1
                             provenance = {
@@ -7739,9 +7758,8 @@ def ct_main(argv=None):
                                     progress.advance('reused', f'seed {h["seed"]}: verified')
                                     continue
                                 _ct_check_settings(old, provenance)
-                                prev_scan = None
                                 try:
-                                    prev_scan = _ct_validate_export(
+                                    _ct_validate_export(
                                         candidate, provenance, (width, height),
                                         a.bit_depth, meta, workflow, api, deep_pixels=True,
                                         clip_info=clip, history_blob=blob)
@@ -7749,7 +7767,7 @@ def ct_main(argv=None):
                                     repair = True
                                     metadata_refresh = _ct_is_workflow_metadata_refresh(
                                         candidate, old, provenance, (width, height),
-                                        a.bit_depth, meta, clip, blob, scan=prev_scan)
+                                        a.bit_depth, meta, clip, blob)
                                     if metadata_refresh:
                                         progress.message(
                                             '    Updating outdated ComfyUI workflow metadata '
@@ -7799,55 +7817,16 @@ def ct_main(argv=None):
                                 job = (str(temp), tensor_id, width, height, meta, workflow, api, blob,
                                        provenance, a.bit_depth, a.png_filter, a.compression_level,
                                        clip, a.verify, unix_us, set_bt)
-                                fut = pool.submit(_ct_worker_render_png, job)
+                                try:
+                                    fut = pool.submit(_ct_worker_render_png, job)
+                                except Exception:
+                                    temp.unlink(missing_ok=True)
+                                    raise
                                 pending_parallel.append((fut, temp, candidate, repair, metadata_refresh,
                                                          record_key, h['seed'], output_kind, cid,
                                                          video_workflow_kind, notes, lineage, logical))
                                 if len(pending_parallel) >= a.jobs * 2:
-                                    item = pending_parallel.pop(0)
-                                    _p_fut, _p_temp, _p_cand, _p_rep, _p_mref, _p_rkey, _p_seed, _p_okind, _p_cid, _p_vwk, _p_notes, _p_lin, _p_log = item
-                                    res = _p_fut.result()
-                                    if not res['ok']:
-                                        failed += 1
-                                        diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', res['error']))
-                                        if a.verbose:
-                                            progress.message(f'    ERROR: {res["error"]}', error=True)
-                                        progress.advance('error', 'Failed image')
-                                    else:
-                                        if res['timestamp_warning']:
-                                            progress.message('    WARNING: timestamp update failed: ' + res['timestamp_warning'], error=True)
-                                        try:
-                                            if _p_rep:
-                                                cur = _ct_provenance_in_file(_p_cand) or {}
-                                                if not _ct_record_key_matches(cur, _p_rkey):
-                                                    raise CTError('damaged export changed during repair; refusing replacement')
-                                            _ct_publish_temp(_p_temp, _p_cand, repair=_p_rep, sync_dirs=sync_dirs)
-                                            exported += 1
-                                            if _p_vwk:
-                                                video_workflows_by_clip[_p_cid] = _p_vwk
-                                            if _p_okind == 'workflow':
-                                                workflows_exported += 1
-                                            elif _p_okind == 'frame':
-                                                frames_exported += 1
-                                                videos_exported.add(_p_cid)
-                                                trusted_frames.add(_p_cand)
-                                            else:
-                                                images_exported += 1
-                                            if _p_rep:
-                                                if _p_mref:
-                                                    refreshed += 1
-                                                else:
-                                                    repaired += 1
-                                            if a.verbose and _p_notes:
-                                                progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in _p_notes))
-                                            progress.advance('saved', f'seed {_p_seed}: exported')
-                                        except Exception as pub_exc:
-                                            _p_temp.unlink(missing_ok=True)
-                                            failed += 1
-                                            diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', str(pub_exc)))
-                                            if a.verbose:
-                                                progress.message(f'    ERROR: {pub_exc}', error=True)
-                                            progress.advance('error', 'Failed image')
+                                    finish_parallel(pending_parallel.pop(0))
                                 continue
                             try:
                                 progress.show(f'seed {h["seed"]}: decoding / compressing')
@@ -7906,49 +7885,7 @@ def ct_main(argv=None):
                             progress.advance('error', 'Failed image')
                     # Drain any remaining parallel worker futures in deterministic order.
                     for item in pending_parallel:
-                        _p_fut, _p_temp, _p_cand, _p_rep, _p_mref, _p_rkey, _p_seed, _p_okind, _p_cid, _p_vwk, _p_notes, _p_lin, _p_log = item
-                        res = _p_fut.result()
-                        if not res['ok']:
-                            failed += 1
-                            diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', res['error']))
-                            if a.verbose:
-                                progress.message(f'    ERROR: {res["error"]}', error=True)
-                            progress.advance('error', 'Failed image')
-                        else:
-                            if res['timestamp_warning']:
-                                progress.message('    WARNING: timestamp update failed: ' + res['timestamp_warning'], error=True)
-                            try:
-                                if _p_rep:
-                                    cur = _ct_provenance_in_file(_p_cand) or {}
-                                    if not _ct_record_key_matches(cur, _p_rkey):
-                                        raise CTError('damaged export changed during repair; refusing replacement')
-                                _ct_publish_temp(_p_temp, _p_cand, repair=_p_rep, sync_dirs=sync_dirs)
-                                exported += 1
-                                if _p_vwk:
-                                    video_workflows_by_clip[_p_cid] = _p_vwk
-                                if _p_okind == 'workflow':
-                                    workflows_exported += 1
-                                elif _p_okind == 'frame':
-                                    frames_exported += 1
-                                    videos_exported.add(_p_cid)
-                                    trusted_frames.add(_p_cand)
-                                else:
-                                    images_exported += 1
-                                if _p_rep:
-                                    if _p_mref:
-                                        refreshed += 1
-                                    else:
-                                        repaired += 1
-                                if a.verbose and _p_notes:
-                                    progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in _p_notes))
-                                progress.advance('saved', f'seed {_p_seed}: exported')
-                            except Exception as pub_exc:
-                                _p_temp.unlink(missing_ok=True)
-                                failed += 1
-                                diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', str(pub_exc)))
-                                if a.verbose:
-                                    progress.message(f'    ERROR: {pub_exc}', error=True)
-                                progress.advance('error', 'Failed image')
+                        finish_parallel(item)
                 finally:
                     if pool is not None:
                         pool.shutdown(wait=True, cancel_futures=True)
@@ -7999,14 +7936,11 @@ def ct_main(argv=None):
                                 raise CTError('clip %s: missing PNGs after frames export; MP4 skipped' % cid)
                             if a.verbose:
                                 print(f'    Clip {cid}: ' + ('planning video' if a.dry_run else 'checking/encoding video...'), flush=True)
-                            if cid in cached_video_workflows:
-                                workflow_metadata, vw_kind = cached_video_workflows[cid]
-                            else:
-                                first_row = clip_groups[cid][0]
-                                workflow_metadata = _ct_clip_video_metadata(
-                                    conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
-                                vw_kind = ('connected' if _ct_is_connected_video_graph(
-                                    json.loads(workflow_metadata['workflow'])) else 'informational')
+                            first_row = clip_groups[cid][0]
+                            workflow_metadata = _ct_clip_video_metadata(
+                                conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
+                            vw_kind = ('connected' if _ct_is_connected_video_graph(
+                                json.loads(workflow_metadata['workflow'])) else 'informational')
                             state = _ct_export_mp4(
                                 conn, index, clip, clip_groups[cid],
                                 video_dirs[cid], a.database.name, a.utc, False,
