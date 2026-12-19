@@ -172,7 +172,7 @@ If you'll export videos, install FFmpeg. With Homebrew (https://brew.sh/) alread
 
     brew install ffmpeg
 
-Confirm that ComfyThings starts:
+Confirm that ComfyThings starts. With uv, run ./ComfyThings.py instead of python3 ComfyThings.py:
 
     python3 ComfyThings.py --version
     python3 ComfyThings.py --help

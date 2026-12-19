@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.9"
+# # fpzip has no prebuilt macOS wheels for Python 3.14 or later.
+# requires-python = ">=3.9,<3.14"
 # dependencies = ["numpy", "fpzip", "certifi"]
 # ///
 """ComfyThings v1.02 — Draw Things database exporter.
