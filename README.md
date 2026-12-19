@@ -46,7 +46,7 @@ Here's what changed:
 
 ## What you get
 
-**Images:** ComfyThings extracts generated still images at their recorded resolution and saves them as **8-bit RGB PNGs by default**. Each PNG includes a reconstructed ComfyUI workflow, its execution data, and available original Draw Things generation metadata. You can request **16-bit PNGs** if you prefer. Images are processed one at a time by default, or in parallel with `--jobs N`.
+**Images:** ComfyThings extracts generated still images at their recorded resolution and saves them as **8-bit RGB PNGs by default**. Each PNG includes a reconstructed ComfyUI workflow, its execution data, and available original Draw Things generation metadata. You can request **16-bit PNGs** if you prefer. Images are processed in parallel by default; use `--jobs 1` to process them one at a time.
 
 **Videos:** When a project contains video clips, ComfyThings exports playable **MP4 videos by default**, including audio if it exists in the source. It also supports MOV, MKV, and WebM, along with several quality settings. Each exported video contains its **ComfyUI workflow and original Draw Things source metadata**, including available generation and video-clip records. You do not need a companion workflow PNG to open a newly exported video's workflow.
 
@@ -284,7 +284,7 @@ These are **all command-line arguments in v1.02**. Options without an explicit v
 | `--videos-only`, `--no-images` | Skip ordinary still images while retaining video exports and their chosen options. These two names do the same thing. |
 | `--bit-depth {8,16}` | PNG color precision. **8** is the default; choose **16** for 16-bit RGB PNGs. |
 | `--png-filter {adaptive,none}` | Choose PNG scanline filtering. **adaptive** is the default; both choices preserve pixel values. |
-| `--compression-level N` | PNG compression from **0** (least) to **9** (most); default **9**. It changes size and compression time, not image quality. |
+| `--compression-level N` | PNG compression from **0** (least) to **9** (most); default **4**. It changes size and compression time, not image quality. It applies to newly written PNGs; existing exports are reused at whatever level they were saved. |
 | `--filename-prefix PREFIX` | Change the `DrawThings` prefix used for generated filenames and clip folders. |
 | `--limit N` | Process only the first **N** eligible ordinary still images; **0** means all. Since video clips must remain complete, use this with `--images-only` or `--no-videos`, not with default encoded-video export. |
 | `--dry-run` | Show which outputs would be made without writing images or videos. Also works with existing-video embedding. |
@@ -296,7 +296,7 @@ These are **all command-line arguments in v1.02**. Options without an explicit v
 | `--no-verify` | Skip that optional *new-file* deep pixel-stream check. Existing-file resume validation still checks prior output. |
 | `--no-integrity-check` | Skip the initial full SQLite `PRAGMA quick_check`. This can save time on a trusted database copy, but removes that pre-export check. |
 | `--offline` | Disable online Civitai model-family lookups for models not in the embedded catalog (network lookups are also skipped during `--dry-run`). |
-| `--jobs N` | Run still/frame PNG decode, compression, and validation across **N** parallel worker processes (**1** default; **0** = auto, up to 8 cores). |
+| `--jobs N` | Export PNGs and decode video frames across **N** parallel worker processes (default **0** = auto, up to 8 cores; **1** = one at a time, which uses the least memory). |
 | `--version` | Print the ComfyThings version and exit. |
 | `--help`, `-h` | Show the built-in help and exit. |
 
@@ -367,7 +367,7 @@ If the video has no useful generation metadata and you don't have its matching w
 
 **Allow time for large projects.** Before exporting, ComfyThings checks the copied SQLite database's integrity (unless disabled), scans its generation histories, and identifies image tensors. Full-resolution image decoding, PNG compression and verification, and video encoding can take considerably longer than just copying files. The time depends on your project size, image dimensions, video lengths, compression settings, and Mac/storage performance. There is no fixed per-project estimate.
 
-**Your Draw Things database is not modified.** ComfyThings reads it in read-only mode. It processes image tensors one at a time, writes to temporary files, validates the result, and then publishes completed outputs. Existing exports are checked before reuse or repair; ComfyThings will not intentionally replace a different file merely because it shares a filename.
+**Your Draw Things database is not modified.** ComfyThings reads it in read-only mode. It writes to temporary files, validates the result, and then publishes completed outputs. Existing exports are checked before reuse or repair; ComfyThings will not intentionally replace a different file merely because it shares a filename.
 
 **Video metadata updates are not video re-encodes.** Adding a workflow to an existing video still requires copying the video container to a temporary file. Larger videos therefore take longer, and enough temporary free space is needed for at least the video being updated.
 
@@ -390,6 +390,8 @@ If the video has no useful generation metadata and you don't have its matching w
 **A video workflow asks for an image.** For image-to-video workflows, choose the original input image in the `LoadImage` node. ComfyThings does not substitute the video's first generated frame for the original input.
 
 **An existing video cannot be updated.** The optional embedding command needs a matching workflow PNG containing usable metadata. The terminal's **Videos not updated** section explains missing matches, ambiguous matches, unreadable metadata, and other reasons.
+
+**The export runs out of memory or reports that a worker process ended abruptly.** Each parallel worker holds a full decoded image. Run the same command again with `--jobs 1` to process one image at a time; finished files are reused.
 
 **An export directory already contains files.** ComfyThings can verify and resume compatible exports, but it may reject files that don't match the expected source or settings. Use a fresh destination if you want an independent conversion rather than a continuation of an earlier one. SDXL base images exported before `--jobs` and `--offline` were added use an older workflow and cannot be resumed; export those projects to a new directory.
 

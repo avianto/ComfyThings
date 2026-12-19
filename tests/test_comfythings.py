@@ -18,11 +18,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 import unittest
 from unittest import mock
@@ -383,6 +385,11 @@ class TestFFmpegAndCli(unittest.TestCase):
             self.assertTrue(a.offline)
             self.assertEqual(a.jobs, 2)
 
+    def test_cli_defaults_to_parallel_workers_and_fast_compression(self):
+        a, _ = ct._ct_parse_args(["project.sqlite3"])
+        self.assertEqual(a.jobs, min(os.cpu_count() or 1, 8))
+        self.assertEqual(a.compression_level, 4)
+
 
 @unittest.skipUnless(HAS_NUMPY, "numpy not installed")
 class TestPngBandedParity(unittest.TestCase):
@@ -510,6 +517,19 @@ def _write_project(path: Path, *, images: int = 0, frames: int = 0, empty_first_
     conn.close()
 
 
+class DeadPool:
+    def __init__(self, **_options):
+        pass
+
+    def submit(self, *_job):
+        future = Future()
+        future.set_exception(BrokenProcessPool("worker died"))
+        return future
+
+    def shutdown(self, **_options):
+        pass
+
+
 @unittest.skipUnless(HAS_NUMPY and HAS_FPZIP, "numpy and fpzip are required")
 class TestEndToEndExport(unittest.TestCase):
     def setUp(self):
@@ -538,6 +558,47 @@ class TestEndToEndExport(unittest.TestCase):
         self.export("--images-only", "--jobs", "2")
         self.assertEqual(len(list(self.output.glob("*.png"))), 6)
 
+    def test_resume_reuses_images_saved_at_another_compression_level(self):
+        _write_project(self.database, images=2)
+        self.export("--images-only", "--compression-level", "9")
+        before = {path: path.read_bytes() for path in self.output.glob("*.png")}
+        self.assertIn("Previously exported files skipped: 2", self.export("--images-only"))
+        self.assertEqual({path: path.read_bytes() for path in self.output.glob("*.png")}, before)
+
+    def test_repair_records_the_compression_level_it_used(self):
+        _write_project(self.database, images=1)
+        self.export("--images-only", "--compression-level", "9")
+        image = next(self.output.glob("*.png"))
+        damaged = bytearray(image.read_bytes())
+        damaged[damaged.index(b"IDAT") + 100] ^= 0xFF
+        image.write_bytes(damaged)
+        self.export("--images-only")
+        self.assertEqual(ct._ct_provenance_in_file(image)["png_compression_level"], 4)
+        self.assertIn("Previously exported files skipped: 1", self.export("--images-only"))
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups are required")
+    def test_interrupt_stops_workers_quietly_and_removes_temporary_files(self):
+        _write_project(self.database, images=400)
+        process = subprocess.Popen(
+            [sys.executable, str(SCRIPT_PATH), str(self.database), str(self.output),
+             "--offline", "--no-progress", "--images-only", "--jobs", "2"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            # A test run started in the background would pass on an ignored SIGINT.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            deadline = time.monotonic() + 60
+            while len(list(self.output.glob("*.png"))) < 20 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os.killpg(process.pid, signal.SIGINT)
+            stderr = process.communicate(timeout=60)[1]
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        self.assertEqual(process.returncode, 130, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(list(self.output.glob(".*.ctpart")), [])
+
     def test_empty_first_slot_image_is_recovered(self):
         _write_project(self.database, images=1, empty_first_slot=True)
         self.export("--images-only")
@@ -545,18 +606,6 @@ class TestEndToEndExport(unittest.TestCase):
 
     def test_dead_parallel_worker_still_reaches_summary(self):
         _write_project(self.database, images=3)
-
-        class DeadPool:
-            def __init__(self, **_options):
-                pass
-
-            def submit(self, *_job):
-                future = Future()
-                future.set_exception(BrokenProcessPool("worker died"))
-                return future
-
-            def shutdown(self, **_options):
-                pass
 
         stdout = io.StringIO()
         with mock.patch.object(ct, "_CT_ProcessPoolExecutor", DeadPool), \
@@ -576,6 +625,62 @@ class TestEndToEndExport(unittest.TestCase):
         streams = ct._ct_ffprobe(videos[0])["streams"]
         self.assertEqual(sorted(stream["codec_type"] for stream in streams), ["audio", "video"])
         self.assertIn("Previously exported MP4 files reused: 1", self.export())
+
+    def test_video_frames_are_decoded_ahead_in_order_within_the_queue_limit(self):
+        _write_project(self.database, frames=6)
+        conn = ct._ct_read_only_connection(self.database)
+        self.addCleanup(conn.close)
+        waiting = []
+        longest_queue = 0
+
+        class LastSubmittedFirstPool:
+            def submit(self, function, job):
+                nonlocal longest_queue
+                future = Future()
+                waiting.append((future, function, job))
+                longest_queue = max(longest_queue, len(waiting))
+                if len(waiting) == 3:
+                    while waiting:
+                        done, run, arguments = waiting.pop()
+                        done.set_result(run(arguments))
+                return future
+
+        for input_bits, convert in ((8, lambda pixels: ct._ct_mp4_rgb24(pixels)),
+                                    (16, lambda pixels: b"".join(ct._ct_mp4_rgb48_rows(pixels)))):
+            with self.subTest(input_bits=input_bits), mock.patch.object(ct, "_CT_WORKER_CONN", conn):
+                jobs = [(number + 1, WIDTH, HEIGHT, input_bits) for number in range(6)]
+                expected = [convert(_frame_pixels(number)) for number in range(6)]
+                self.assertEqual(list(ct._ct_video_frames(conn, jobs)), expected)
+                self.assertEqual(
+                    list(ct._ct_video_frames(conn, jobs, LastSubmittedFirstPool(), queue_limit=3)), expected)
+        self.assertEqual(longest_queue, 3)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_parallel_video_matches_serial_video(self):
+        _write_project(self.database, frames=6)
+        for quality in ("default", "lossless"):
+            decoded = []
+            for jobs in ("1", "2"):
+                self.output = self.root / f"{quality}-{jobs}"
+                self.export("--video-quality", quality, "--jobs", jobs)
+                video = next(path for path in self.output.rglob("*") if path.suffix in (".mp4", ".mkv"))
+                decoded.append(subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", str(video), "-map", "0:v", "-f", "rawvideo", "-"],
+                    capture_output=True, check=True).stdout)
+            with self.subTest(quality=quality):
+                self.assertTrue(decoded[0] and decoded[0] == decoded[1], "parallel video differs")
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_dead_video_worker_is_reported_as_a_failed_video(self):
+        _write_project(self.database, frames=6)
+        stdout = io.StringIO()
+        with mock.patch.object(ct, "_CT_ProcessPoolExecutor", DeadPool), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            exit_code = ct.ct_main([str(self.database), str(self.output), "--offline",
+                                    "--no-progress", "--jobs", "2"])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("worker died", stdout.getvalue())
+        self.assertEqual(list(self.output.rglob("*.mp4")), [])
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
     def test_lossless_video_keeps_16_bits_when_8_bit_frames_are_exported(self):

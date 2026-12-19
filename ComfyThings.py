@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse as _ct_argparse
 import base64 as _ct_base64
 import binascii as _ct_binascii
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor as _CT_ProcessPoolExecutor, ThreadPoolExecutor as _CT_ThreadPoolExecutor
 from contextlib import contextmanager as _ct_contextmanager
 import copy
@@ -43,6 +43,7 @@ import os as _ct_os
 from pathlib import Path as _ct_Path
 import re as _ct_re
 import shutil as _ct_shutil
+import signal as _ct_signal
 import sqlite3 as _ct_sqlite3
 import ssl as _ct_ssl
 import struct as _ct_struct
@@ -6756,9 +6757,35 @@ def _ct_mp4_rgb48_rows(pixels, *, assume_finite=False):
         yield np.rint((np.clip(band, -1.0, 1.0).astype(np.float64) * 0.5 + 0.5) * 65535.0).astype('<u2').tobytes()
 
 
+def _ct_frame_bytes(conn, tensor_id, width, height, input_bits):
+    pixels = _ct_decode_pixels(conn, tensor_id, width, height)
+    if input_bits == 16:
+        return b''.join(_ct_mp4_rgb48_rows(pixels, assume_finite=True))
+    return _ct_mp4_rgb24(pixels, assume_finite=True)
+
+
+def _ct_video_frames(conn, frame_jobs, frame_pool=None, queue_limit=1):
+    """Yield raw frames in order; a pool decodes up to queue_limit frames ahead."""
+    if frame_pool is None:
+        for job in frame_jobs:
+            yield _ct_frame_bytes(conn, *job)
+        return
+    pending = deque()
+    try:
+        for job in frame_jobs:
+            pending.append(frame_pool.submit(_ct_worker_frame_bytes, job))
+            if len(pending) >= queue_limit:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
 def _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, png_pattern,
                            audio_path, owner, progress=None, video_format="mp4", video_quality="default",
-                           workflow_metadata=None):
+                           workflow_metadata=None, frame_pool=None, frame_queue_limit=1):
     """Encode from existing PNGs or pipe decoded DB RGB frames to stdin.
 
     Metadata is supplied via a private ffmetadata file to avoid OS ARG_MAX /
@@ -6845,21 +6872,16 @@ def _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, png_pattern,
             broken_pipe = False
             try:
                 if not png_pattern:
-                    for frame_ordinal, row in enumerate(rows, 1):
+                    frame_jobs = [(*index[(row[1], row[2])], spec['input_bits']) for row in rows]
+                    frames = _ct_video_frames(conn, frame_jobs, frame_pool, frame_queue_limit)
+                    for frame_ordinal, frame in enumerate(frames, 1):
                         if _ct_time.monotonic() > deadline:
                             raise CTError('FFmpeg encoding exceeded one-hour timeout')
-                        _, lineage, logical, _, _, _ = row
-                        tensor_id, w, hgt = index[(lineage, logical)]
                         if proc.poll() is not None:
                             broken_pipe = True
                             break
-                        pixels = _ct_decode_pixels(conn, tensor_id, w, hgt)
                         try:
-                            if spec['input_bits'] == 16:
-                                for raw_band in _ct_mp4_rgb48_rows(pixels, assume_finite=True):
-                                    proc.stdin.write(raw_band)
-                            else:
-                                proc.stdin.write(_ct_mp4_rgb24(pixels, assume_finite=True))
+                            proc.stdin.write(frame)
                         except (BrokenPipeError, OSError):
                             broken_pipe = True
                             break
@@ -6906,7 +6928,7 @@ def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
                    *, ffmpeg_tools=None, dry_run=False, no_birthtime=False, show_progress=True,
                    destination=None, frame_source_dir=None, video_format='mp4', video_quality='default',
                    filename_prefix='DrawThings', video_status=None, workflow_metadata=None,
-                   verify=True, trusted_frames=None):
+                   verify=True, trusted_frames=None, frame_pool=None, frame_queue_limit=1):
     """Export a full clip atomically, with deterministic ownership and resume."""
     if len(rows) != clip['count'] or [r[5]['index_in_a_clip'] for r in rows] != list(range(clip['count'])):
         raise CTError('clip %s is missing ordered frames; MP4 export requires a complete clip'
@@ -6997,7 +7019,8 @@ def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
         try:
             _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, pattern, audio_path, owner,
                                   progress=prog, video_format=video_format, video_quality=video_quality,
-                                  workflow_metadata=workflow_metadata)
+                                  workflow_metadata=workflow_metadata,
+                                  frame_pool=frame_pool, frame_queue_limit=frame_queue_limit)
         finally:
             if video_status is not None:
                 prog.clear()
@@ -7036,7 +7059,13 @@ _CT_WORKER_CONN = None
 
 def _ct_worker_init(db_path):
     global _CT_WORKER_CONN
+    # Ctrl-C reaches the whole process group; the parent alone handles it.
+    _ct_signal.signal(_ct_signal.SIGINT, _ct_signal.SIG_IGN)
     _CT_WORKER_CONN = _ct_read_only_connection(db_path, check_integrity=False)
+
+
+def _ct_worker_frame_bytes(job):
+    return _ct_frame_bytes(_CT_WORKER_CONN, *job)
 
 
 def _ct_worker_render_png(job):
@@ -7093,8 +7122,8 @@ def _ct_parse_args(argv=None):
                    help='RGB PNG precision: 8 (default, smaller files) or 16 (maximum fidelity)')
     p.add_argument('--png-filter', choices=('adaptive', 'none'), default='adaptive',
                    help='lossless scanline filtering: adaptive (default) or none')
-    p.add_argument('--compression-level', type=int, default=9,
-                   help='zlib compression level 0..9 (default 9)')
+    p.add_argument('--compression-level', type=int, default=4,
+                   help='zlib compression level 0..9 (default 4; applies to newly written PNGs)')
     p.add_argument('--dry-run', action='store_true',
                    help='inspect planned exports without writing image files')
     p.add_argument('--no-set-birthtime', action='store_true',
@@ -7107,8 +7136,8 @@ def _ct_parse_args(argv=None):
                    help='skip full SQLite PRAGMA quick_check for trusted database copies (default: check)')
     p.add_argument('--offline', action='store_true',
                    help='disable online Civitai model-family lookups (also skipped during --dry-run)')
-    p.add_argument('--jobs', type=int, default=1, metavar='N',
-                   help='parallel PNG export workers (default: 1; 0 = auto up to 8 cores)')
+    p.add_argument('--jobs', type=int, default=0, metavar='N',
+                   help='parallel PNG export and video decode workers (default: 0 = auto up to 8 cores; 1 = serial)')
     p.add_argument('--verbose', '-v', action='store_true',
                    help='show per-clip and per-image details; disables live progress bars')
     verification = p.add_mutually_exclusive_group()
@@ -7511,7 +7540,7 @@ def ct_main(argv=None):
                 if a.offline or a.dry_run:
                     print('    Civitai online lookups: disabled')
                 if a.jobs > 1:
-                    print(f'    Parallel PNG workers: {a.jobs}')
+                    print(f'    Parallel workers: {a.jobs}')
             if not a.dry_run:
                 a.output_dir.mkdir(parents=True, exist_ok=True)
             from contextlib import nullcontext
@@ -7743,6 +7772,9 @@ def ct_main(argv=None):
                             metadata_refresh = False
                             if exists and not a.dry_run:
                                 old = _ct_provenance_in_file(candidate) or {}
+                                # The level changes file size, never pixels, so any saved level can be reused.
+                                if 'png_compression_level' in old:
+                                    provenance['png_compression_level'] = old['png_compression_level']
                                 if (resolution['source'] == 'Civitai lookup' and
                                         resolution['status'] in ('error', 'ambiguous', 'unknown') and
                                         _ct_resume_previous_civitai_export(
@@ -7768,6 +7800,7 @@ def ct_main(argv=None):
                                     metadata_refresh = _ct_is_workflow_metadata_refresh(
                                         candidate, old, provenance, (width, height),
                                         a.bit_depth, meta, clip, blob)
+                                    provenance['png_compression_level'] = a.compression_level
                                     if metadata_refresh:
                                         progress.message(
                                             '    Updating outdated ComfyUI workflow metadata '
@@ -7826,7 +7859,8 @@ def ct_main(argv=None):
                                                          record_key, h['seed'], output_kind, cid,
                                                          video_workflow_kind, notes, lineage, logical))
                                 if len(pending_parallel) >= a.jobs * 2:
-                                    finish_parallel(pending_parallel.pop(0))
+                                    finish_parallel(pending_parallel[0])
+                                    del pending_parallel[0]
                                 continue
                             try:
                                 progress.show(f'seed {h["seed"]}: decoding / compressing')
@@ -7889,6 +7923,8 @@ def ct_main(argv=None):
                 finally:
                     if pool is not None:
                         pool.shutdown(wait=True, cancel_futures=True)
+                        for item in pending_parallel:
+                            item[1].unlink(missing_ok=True)
                     resolver.save_cache()
                 for d in sync_dirs:
                     _ct_sync_dir(d)
@@ -7916,65 +7952,74 @@ def ct_main(argv=None):
                     ffmpeg_tools = ffmpeg_tools_early
                     clip_ids = sorted(selected_clips)
                     video_status = _CTVideoStatus(enabled=not (a.no_progress or a.verbose))
+                    frame_pool = (_CT_ProcessPoolExecutor(max_workers=a.jobs,
+                                                          initializer=_ct_worker_init,
+                                                          initargs=(str(a.database.resolve()),))
+                                  if a.jobs > 1 and clip_ids and not a.dry_run else None)
                     if clip_ids and not a.verbose:
                         print(f'Video export: {len(clip_ids)} clip(s)', flush=True)
                         print(flush=True)
-                    for ordinal, cid in enumerate(clip_ids, 1):
-                        clip = clips[cid]
-                        video_status.begin(cid, ordinal, len(clip_ids), a.video_format)
-                        try:
-                            if len(clip_groups[cid]) != clip['count']:
-                                raise CTError('clip %s: incomplete frame history (%s/%s); '
-                                              'cannot produce a complete MP4' % (
-                                                  cid, len(clip_groups[cid]), clip['count']))
-                            if not a.dry_run and a.export_frames and any(
-                                    r[5]['clip_id'] == cid and
-                                    not (video_dirs[cid] / (a.filename_prefix + '_' +
-                                         _ct_dt_from_epoch_us(clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f') +
-                                         '_%06d.png' % (r[5]['index_in_a_clip'] + 1))).exists()
-                                    for r in clip_groups[cid]):
-                                raise CTError('clip %s: missing PNGs after frames export; MP4 skipped' % cid)
-                            if a.verbose:
-                                print(f'    Clip {cid}: ' + ('planning video' if a.dry_run else 'checking/encoding video...'), flush=True)
-                            first_row = clip_groups[cid][0]
-                            workflow_metadata = _ct_clip_video_metadata(
-                                conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
-                            vw_kind = ('connected' if _ct_is_connected_video_graph(
-                                json.loads(workflow_metadata['workflow'])) else 'informational')
-                            state = _ct_export_mp4(
-                                conn, index, clip, clip_groups[cid],
-                                video_dirs[cid], a.database.name, a.utc, False,
-                                ffmpeg_tools=ffmpeg_tools, dry_run=a.dry_run,
-                                no_birthtime=a.no_set_birthtime,
-                                show_progress=not (a.no_progress or a.verbose),
-                                destination=mp4_destinations.get(cid),
-                                frame_source_dir=video_dirs[cid], video_format=a.video_format,
-                                video_quality=a.video_quality, filename_prefix=a.filename_prefix,
-                                video_status=video_status if not (a.no_progress or a.verbose) else None,
-                                workflow_metadata=workflow_metadata,
-                                verify=a.verify,
-                                trusted_frames=trusted_frames)
-                            if not a.dry_run and state == 'verified':
-                                dest = mp4_destinations[cid]
-                                metadata_status = _ct_video_remux_workflow(
-                                    dest, workflow_metadata, *ffmpeg_tools,
-                                    no_birthtime=a.no_set_birthtime)
-                                if metadata_status in ('existing-workflow', 'existing-source'):
-                                    raise CTError('video already has different workflow or source metadata; '
-                                                  'refusing to replace it')
-                                if metadata_status in ('embedded', 'source-added', 'workflow-upgraded') and a.verbose:
-                                    print('    Clip %s: embedded metadata into existing video without re-encoding' % cid)
-                            video_workflows_by_clip[cid] = vw_kind
-                            mp4_stats[state] += 1
-                            if a.verbose:
-                                print(f'    Clip {cid}: {a.video_format.upper()} {state}')
-                        except Exception as exc:
-                            mp4_stats['failed'] += 1
-                            diagnostics.append((f'Clip {cid} {a.video_format.upper()}', str(exc)))
-                            if a.verbose:
-                                print(f'    ERROR: clip {cid} video export: {exc}', file=_ct_sys.stderr)
-                        finally:
-                            video_status.stop()
+                    try:
+                        for ordinal, cid in enumerate(clip_ids, 1):
+                            clip = clips[cid]
+                            video_status.begin(cid, ordinal, len(clip_ids), a.video_format)
+                            try:
+                                if len(clip_groups[cid]) != clip['count']:
+                                    raise CTError('clip %s: incomplete frame history (%s/%s); '
+                                                  'cannot produce a complete MP4' % (
+                                                      cid, len(clip_groups[cid]), clip['count']))
+                                if not a.dry_run and a.export_frames and any(
+                                        r[5]['clip_id'] == cid and
+                                        not (video_dirs[cid] / (a.filename_prefix + '_' +
+                                             _ct_dt_from_epoch_us(clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f') +
+                                             '_%06d.png' % (r[5]['index_in_a_clip'] + 1))).exists()
+                                        for r in clip_groups[cid]):
+                                    raise CTError('clip %s: missing PNGs after frames export; MP4 skipped' % cid)
+                                if a.verbose:
+                                    print(f'    Clip {cid}: ' + ('planning video' if a.dry_run else 'checking/encoding video...'), flush=True)
+                                first_row = clip_groups[cid][0]
+                                workflow_metadata = _ct_clip_video_metadata(
+                                    conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
+                                vw_kind = ('connected' if _ct_is_connected_video_graph(
+                                    json.loads(workflow_metadata['workflow'])) else 'informational')
+                                state = _ct_export_mp4(
+                                    conn, index, clip, clip_groups[cid],
+                                    video_dirs[cid], a.database.name, a.utc, False,
+                                    ffmpeg_tools=ffmpeg_tools, dry_run=a.dry_run,
+                                    no_birthtime=a.no_set_birthtime,
+                                    show_progress=not (a.no_progress or a.verbose),
+                                    destination=mp4_destinations.get(cid),
+                                    frame_source_dir=video_dirs[cid], video_format=a.video_format,
+                                    video_quality=a.video_quality, filename_prefix=a.filename_prefix,
+                                    video_status=video_status if not (a.no_progress or a.verbose) else None,
+                                    workflow_metadata=workflow_metadata,
+                                    verify=a.verify,
+                                    trusted_frames=trusted_frames,
+                                    frame_pool=frame_pool, frame_queue_limit=a.jobs * 2)
+                                if not a.dry_run and state == 'verified':
+                                    dest = mp4_destinations[cid]
+                                    metadata_status = _ct_video_remux_workflow(
+                                        dest, workflow_metadata, *ffmpeg_tools,
+                                        no_birthtime=a.no_set_birthtime)
+                                    if metadata_status in ('existing-workflow', 'existing-source'):
+                                        raise CTError('video already has different workflow or source metadata; '
+                                                      'refusing to replace it')
+                                    if metadata_status in ('embedded', 'source-added', 'workflow-upgraded') and a.verbose:
+                                        print('    Clip %s: embedded metadata into existing video without re-encoding' % cid)
+                                video_workflows_by_clip[cid] = vw_kind
+                                mp4_stats[state] += 1
+                                if a.verbose:
+                                    print(f'    Clip {cid}: {a.video_format.upper()} {state}')
+                            except Exception as exc:
+                                mp4_stats['failed'] += 1
+                                diagnostics.append((f'Clip {cid} {a.video_format.upper()}', str(exc)))
+                                if a.verbose:
+                                    print(f'    ERROR: clip {cid} video export: {exc}', file=_ct_sys.stderr)
+                            finally:
+                                video_status.stop()
+                    finally:
+                        if frame_pool is not None:
+                            frame_pool.shutdown(wait=True, cancel_futures=True)
                 resolver.save_cache()
                 stats = {
                     'exported': exported, 'skipped': skipped, 'repaired': repaired,
