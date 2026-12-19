@@ -46,7 +46,7 @@ Here's what changed:
 
 ## What you get
 
-**Images:** ComfyThings extracts generated still images at their recorded resolution and saves them as **8-bit RGB PNGs by default**. Each PNG includes a reconstructed ComfyUI workflow, its execution data, and available original Draw Things generation metadata. You can request **16-bit PNGs** if you prefer. Images are processed one at a time, not in parallel.
+**Images:** ComfyThings extracts generated still images at their recorded resolution and saves them as **8-bit RGB PNGs by default**. Each PNG includes a reconstructed ComfyUI workflow, its execution data, and available original Draw Things generation metadata. You can request **16-bit PNGs** if you prefer. Images are processed one at a time by default, or in parallel with `--jobs N`.
 
 **Videos:** When a project contains video clips, ComfyThings exports playable **MP4 videos by default**, including audio if it exists in the source. It also supports MOV, MKV, and WebM, along with several quality settings. Each exported video contains its **ComfyUI workflow and original Draw Things source metadata**, including available generation and video-clip records. You do not need a companion workflow PNG to open a newly exported video's workflow.
 
@@ -57,8 +57,8 @@ ComfyThings reconstructs workflows from the information Draw Things stored. It s
 ## Requirements
 
 - **A Mac running macOS.** This release is intended for macOS, not Windows or Linux.
-- **Python 3.9 or later** (available as `python3` in Terminal).
-- The Python packages **numpy**, **fpzip**, and **certifi**.
+- **Python 3.9–3.13** (`>=3.9,<3.14`, available as `python3` in Terminal; `fpzip` has no prebuilt macOS wheels for Python 3.14+).
+- The Python packages **numpy**, **fpzip**, and **certifi** (`certifi` supports optional online Civitai model-family lookups when a model is not in the embedded catalog; disable with `--offline`, and `--dry-run` skips network lookups automatically).
 - **FFmpeg and ffprobe** if you want to export or update videos. They are not needed for an images-only export.
 - Enough free storage for the exported images and videos, and temporary files used during safe writes.
 - A **copy of a Draw Things `.sqlite3` project database**.
@@ -295,6 +295,8 @@ These are **all command-line arguments in v1.02**. Options without an explicit v
 | `--verify` | Enable the additional post-write PNG pixel-stream check (already enabled by default). |
 | `--no-verify` | Skip that optional *new-file* deep pixel-stream check. Existing-file resume validation still checks prior output. |
 | `--no-integrity-check` | Skip the initial full SQLite `PRAGMA quick_check`. This can save time on a trusted database copy, but removes that pre-export check. |
+| `--offline` | Disable online Civitai model-family lookups for models not in the embedded catalog (network lookups are also skipped during `--dry-run`). |
+| `--jobs N` | Run still/frame PNG decode, compression, and validation across **N** parallel worker processes (**1** default; **0** = auto, up to 8 cores). |
 | `--version` | Print the ComfyThings version and exit. |
 | `--help`, `-h` | Show the built-in help and exit. |
 

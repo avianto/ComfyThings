@@ -23,43 +23,92 @@ HTTPS; default MP4 export additionally requires FFmpeg and ffprobe on PATH.
 """
 from __future__ import annotations
 
-import argparse
+import argparse as _ct_argparse
+import base64 as _ct_base64
 import binascii as _ct_binascii
-import csv
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor as _CT_ProcessPoolExecutor, ThreadPoolExecutor as _CT_ThreadPoolExecutor
+from contextlib import contextmanager as _ct_contextmanager
 import copy
 import ctypes
-from datetime import datetime
+from datetime import datetime as _ct_datetime, timezone as _ct_timezone
+import errno as _ct_errno
+import functools as _ct_functools
 import hashlib
-import math
-import io
+import http.client as _ct_http_client
+import itertools as _ct_itertools
 import json
-import os
-from pathlib import Path
-import re
-import shutil
-import struct
-import sys
-import tempfile
+import math as _ct_math
+import os as _ct_os
+from pathlib import Path as _ct_Path
+import re as _ct_re
+import shutil as _ct_shutil
+import sqlite3 as _ct_sqlite3
+import ssl as _ct_ssl
+import struct as _ct_struct
+import subprocess as _ct_subprocess
+import sys as _ct_sys
+import tempfile as _ct_tempfile
 import textwrap
+import threading as _ct_threading
+import time as _ct_time
+from urllib.error import HTTPError as _CT_HTTPError, URLError as _CT_URLError
+from urllib.parse import urlencode as _ct_urlencode
+from urllib.request import Request as _CT_Request, urlopen as _ct_urlopen
 import xml.etree.ElementTree as ET
-import zlib
+import xml.sax.saxutils as _ct_xml_escape
+import zlib as _ct_zlib
+
+# Preserve short module aliases referenced by the shared core helpers below.
+math = _ct_math
+os = _ct_os
+re = _ct_re
+struct = _ct_struct
+tempfile = _ct_tempfile
+zlib = _ct_zlib
+Path = _ct_Path
 
 VERSION = "1.02"
+CT_VERSION = "v" + VERSION
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 TEXT_TYPES = (b"tEXt", b"zTXt", b"iTXt")
 XMP_KEY = "XML:com.adobe.xmp"
 MAX_TEXT = 32 * 1024 * 1024
+MAX_TOTAL_TEXT = 4 * MAX_TEXT
 BUF = 1024 * 1024
-BAK_RE = re.compile(r"\.bak\d+\.png$", re.I)
-# Short names encode the six-digit filesystem creation microseconds.
-# Optional _1/_2/... suffixes distinguish truly identical creation timestamps.
-SHORT_NAME_RE = re.compile(
-    r"^DrawThings_\d{8}_\d{6}_\d{6}(?:_[1-9]\d*)?$", re.I)
 FILETIME_EPOCH = 116444736000000000  # 100 ns ticks between 1601 and 1970
+
+# Precompiled hot-path regexes
+_CT_SUFFIX_INDEX_RE = _ct_re.compile(r'_[1-9]\d*')
+_CT_DIAG_COUNT_RE = _ct_re.compile(r'stored=(\d+) requested=(\d+) .*?histories=(\d+)')
+_CT_DIAG_KEY_RE = _ct_re.compile(r'lineage=(-?\d+) logical_time=(-?\d+)')
+_CT_FFMPEG_FRAME_RE = _ct_re.compile(r'(?m)^frame=(\d+)')
+_CT_SPACED_RE = _ct_re.compile(r'[_ .-]+')
+_CT_VERSION_SUFFIX_RE = _ct_re.compile(r'(?:[_ .-]+)(?:v\d+(?:\.\d+)?|[a-z]{1,3}\d{1,2})$', _ct_re.I)
+
+_CT_NP_CACHE = None
+_CT_FPZIP_CACHE = None
+
+
+def _ct_np():
+    global _CT_NP_CACHE
+    if _CT_NP_CACHE is None:
+        import numpy as _np
+        _CT_NP_CACHE = _np
+    return _CT_NP_CACHE
+
+
+def _ct_fpzip():
+    global _CT_FPZIP_CACHE
+    if _CT_FPZIP_CACHE is None:
+        import fpzip as _fpz
+        _CT_FPZIP_CACHE = _fpz
+    return _CT_FPZIP_CACHE
+
 
 SAMPLE_MAP = {
     "euler": "euler", "euler a": "euler_ancestral", "euler ancestral": "euler_ancestral",
-    "euler a substep": "euler_ancestral", "heun": "heun", "plms": None,
+    "heun": "heun", "plms": None,
     "lms": "lms", "ddim": "ddim", "tcd": "lcm", "lcm": "lcm",
     "dpm++ 2m": "dpmpp_2m", "dpm++ 2s a": "dpmpp_2s_ancestral",
     "dpm++ sde": "dpmpp_sde", "dpm++ 2m sde": "dpmpp_2m_sde",
@@ -73,7 +122,7 @@ class ConversionError(Exception):
 
 
 def json_text(obj):
-    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 def _text_value(tag, payload):
@@ -110,21 +159,20 @@ def _text_value(tag, payload):
 def _bounded_inflate(data):
     dec = zlib.decompressobj()
     raw = dec.decompress(data, MAX_TEXT + 1)
-    if len(raw) > MAX_TEXT or dec.unconsumed_tail:
-        raise ConversionError("compressed metadata exceeds size limit")
-    raw += dec.flush(MAX_TEXT + 1 - len(raw))
-    if len(raw) > MAX_TEXT or not dec.eof:
+    if len(raw) > MAX_TEXT or dec.unconsumed_tail or not dec.eof:
         raise ConversionError("invalid or oversized compressed metadata")
     return raw
 
 
-def scan_png(path):
+def scan_png(path, *, hash_idat=False):
     """Read PNG structure/check CRC without decoding or recompressing pixels."""
     chunks = []
     texts = {}
     xmp_payloads = []
-    idat = hashlib.sha256()
+    idat = hashlib.sha256() if hash_idat else None
     dimensions = None
+    ihdr_info = None
+    total_text_bytes = 0
     seen_idat = False
     seen_iend = False
     with open(path, "rb") as stream:
@@ -138,43 +186,70 @@ def scan_png(path):
             if len(header) != 8:
                 raise ConversionError("truncated PNG chunk header")
             length, kind = struct.unpack(">I4s", header)
-            if not all((65 <= c <= 90 or 97 <= c <= 122) for c in kind):
+            if length > 0x7FFFFFFF:
+                raise ConversionError("PNG chunk exceeds specification limit")
+            if not (kind.isalpha() and kind.isascii()):
                 raise ConversionError("invalid PNG chunk type")
             crc = zlib.crc32(kind)
-            captured = bytearray() if kind in TEXT_TYPES and length <= MAX_TEXT else None
-            first = bytearray() if kind == b"IHDR" and length == 13 else None
-            remaining = length
-            while remaining:
-                part = stream.read(min(remaining, BUF))
-                if not part:
+            want_text = kind in TEXT_TYPES and length <= MAX_TEXT
+            direct_bytes = None
+            captured = None
+            if want_text:
+                if length <= BUF:
+                    direct_bytes = stream.read(length)
+                    if len(direct_bytes) != length:
+                        raise ConversionError("truncated PNG chunk data")
+                    crc = zlib.crc32(direct_bytes, crc)
+                else:
+                    captured = bytearray()
+                    remaining = length
+                    while remaining:
+                        part = stream.read(min(remaining, BUF))
+                        if not part:
+                            raise ConversionError("truncated PNG chunk data")
+                        crc = zlib.crc32(part, crc)
+                        captured.extend(part)
+                        remaining -= len(part)
+            elif kind == b"IHDR" and length == 13:
+                direct_bytes = stream.read(13)
+                if len(direct_bytes) != 13:
                     raise ConversionError("truncated PNG chunk data")
-                crc = zlib.crc32(part, crc)
-                if captured is not None:
-                    captured.extend(part)
-                if first is not None:
-                    first.extend(part)
-                if kind == b"IDAT":
-                    idat.update(part)
-                remaining -= len(part)
+                crc = zlib.crc32(direct_bytes, crc)
+            else:
+                remaining = length
+                while remaining:
+                    part = stream.read(min(remaining, BUF))
+                    if not part:
+                        raise ConversionError("truncated PNG chunk data")
+                    crc = zlib.crc32(part, crc)
+                    if idat is not None and kind == b"IDAT":
+                        idat.update(part)
+                    remaining -= len(part)
             expected = stream.read(4)
             if len(expected) != 4:
                 raise ConversionError("truncated PNG CRC")
             if struct.unpack(">I", expected)[0] != crc & 0xffffffff:
                 raise ConversionError("PNG CRC mismatch: " + kind.decode("ascii"))
             keyword = None
-            if captured is not None:
-                keyword, val = _text_value(kind, bytes(captured))
+            if want_text:
+                payload = direct_bytes if direct_bytes is not None else bytes(captured)
+                keyword, val = _text_value(kind, payload)
                 if keyword is not None and val is not None:
+                    total_text_bytes += len(val)
+                    if total_text_bytes > MAX_TOTAL_TEXT:
+                        raise ConversionError("aggregate PNG text metadata exceeds limit")
                     texts.setdefault(keyword, []).append(val)
-                if keyword == XMP_KEY:
-                    xmp_payloads.append(val)
+                    if keyword == XMP_KEY:
+                        xmp_payloads.append(val)
             if kind == b"IHDR":
-                if chunks or first is None:
+                if chunks or length != 13 or direct_bytes is None:
                     raise ConversionError("invalid PNG IHDR")
-                w, h = struct.unpack(">II", first[:8])
-                if not w or not h:
+                w, h, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+                    ">IIBBBBB", direct_bytes)
+                if not w or not h or w > 0x7FFFFFFF or h > 0x7FFFFFFF:
                     raise ConversionError("invalid image dimensions")
                 dimensions = (w, h)
+                ihdr_info = (bit_depth, color_type, compression, filter_method, interlace)
             if kind == b"IDAT":
                 seen_idat = True
             chunks.append((pos, 12 + length, kind, keyword))
@@ -182,21 +257,23 @@ def scan_png(path):
                 if length != 0:
                     raise ConversionError("invalid IEND chunk")
                 seen_iend = True
-                tail_len = len(stream.read())
-                if tail_len:
+                if stream.read(1):
                     raise ConversionError("unexpected data after PNG IEND")
                 break
     if not dimensions or not seen_idat or not seen_iend:
         raise ConversionError("missing PNG IHDR, IDAT or IEND")
     return {"chunks": chunks, "texts": texts, "xmp": xmp_payloads,
-            "dims": dimensions, "idat_sha256": idat.hexdigest()}
+            "dims": dimensions, "ihdr": ihdr_info,
+            "idat_sha256": idat.hexdigest() if idat is not None else None}
 
 
 def drawthings_json(scan):
     """Find original Draw Things JSON in XMP EXIF UserComment."""
-    json_objects = []
     for item in scan["xmp"]:
         if not item:
+            continue
+        upper = item.upper()
+        if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
             continue
         try:
             root = ET.fromstring(item)
@@ -204,22 +281,27 @@ def drawthings_json(scan):
             continue
         for node in root.iter():
             if node.tag == "{http://ns.adobe.com/exif/1.0/}UserComment":
-                for candidate in ("".join(node.itertext()).strip(),):
+                li_nodes = [el for el in node.iter("{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li")]
+                candidates = ([("".join(el.itertext()).strip()) for el in li_nodes]
+                              if li_nodes else ["".join(node.itertext()).strip()])
+                for candidate in candidates:
+                    if not candidate:
+                        continue
                     try:
                         value = json.loads(candidate)
                         if isinstance(value, dict) and (
                                 ("model" in value and "sampler" in value) or
                                 ("v2" in value and isinstance(value["v2"], dict))):
-                            json_objects.append(value)
-                    except (json.JSONDecodeError, ValueError):
+                            return value
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         pass
-    if not json_objects:
-        raise ConversionError("no Draw Things JSON in XMP exif:UserComment")
-    return json_objects[0]
+    raise ConversionError("no Draw Things JSON in XMP exif:UserComment")
 
 
 def _as_int(value, name, low, high):
     if isinstance(value, bool):
+        raise ConversionError("invalid " + name)
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
         raise ConversionError("invalid " + name)
     try:
         num = int(value)
@@ -231,6 +313,8 @@ def _as_int(value, name, low, high):
 
 
 def _as_float(value, name, low, high):
+    if isinstance(value, bool):
+        raise ConversionError("invalid " + name)
     try:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -255,8 +339,6 @@ def sampler_mapping(label, warnings):
             break
     else:
         scheduler = "normal"
-    if lower == "euler a" and suffix == "substep":
-        lower = "euler a"
     core = SAMPLE_MAP.get(lower, "unsupported")
     if core is None or core == "unsupported":
         raise ConversionError("unsupported Draw Things sampler: " + label)
@@ -301,6 +383,10 @@ class Graph:
         return node_id
 
     def connect(self, src, source_name, dst, dest_name):
+        if not (1 <= src <= len(self.nodes)) or not (1 <= dst <= len(self.nodes)):
+            raise ConversionError("invalid graph node ID")
+        if str(src) not in self.api or str(dst) not in self.api:
+            raise ConversionError("cannot connect frontend-only graph node")
         source = self.nodes[src-1]
         target = self.nodes[dst-1]
         outs = [i for i, o in enumerate(source["outputs"]) if o["name"] == source_name]
@@ -372,6 +458,14 @@ def _ct_video_source_configuration(meta, clip, resolution):
     if not isinstance(meta, dict) or not isinstance(clip, dict):
         raise CTError('video generation metadata is missing')
     try:
+        for key in ('width', 'height', 'count'):
+            if isinstance(clip[key], bool):
+                raise CTError('invalid source video configuration')
+        for key in ('seed', 'steps'):
+            if isinstance(meta[key], bool):
+                raise CTError('invalid source video configuration')
+        if isinstance(clip['fps'], bool) or isinstance(meta['scale'], bool):
+            raise CTError('invalid source video configuration')
         width, height, length = (int(clip[key]) for key in ('width', 'height', 'count'))
         fps = float(clip['fps'])
         seed = int(meta['seed'])
@@ -421,11 +515,21 @@ def _ct_explicit_video_task(meta):
 
 def validate_graph(w, a):
     ns = {n["id"]: n for n in w["nodes"]}
-    if len(ns) != len(w["nodes"]) or len(w["links"]) != w["last_link_id"]:
+    if len(ns) != len(w["nodes"]):
         raise ConversionError("bad graph IDs")
+    last_node_id = w.get("last_node_id")
+    if isinstance(last_node_id, bool) or not isinstance(last_node_id, int) or last_node_id < 0:
+        raise ConversionError("bad graph last_node_id")
+    if any(isinstance(i, bool) or not isinstance(i, int) or not (1 <= i <= last_node_id) for i in ns):
+        raise ConversionError("bad graph IDs")
+    last_link_id = w.get("last_link_id")
+    if isinstance(last_link_id, bool) or not isinstance(last_link_id, int) or last_link_id < 0:
+        raise ConversionError("bad graph last_link_id")
     links = {ln[0]: ln for ln in w["links"]}
     if len(links) != len(w["links"]):
         raise ConversionError("duplicate graph link IDs")
+    if any(isinstance(lid, bool) or not isinstance(lid, int) or not (1 <= lid <= last_link_id) for lid in links):
+        raise ConversionError("bad graph link IDs")
     if set(a) != {str(i) for i in ns if ns[i]["type"] != "Note"}:
         raise ConversionError("API graph node mismatch")
     for node in ns.values():
@@ -433,10 +537,14 @@ def validate_graph(w, a):
             raise ConversionError("informational Note has executable sockets")
     if not a and (not ns or any(node["type"] != "Note" for node in ns.values())):
         raise ConversionError("informational workflow must contain only Note nodes")
+    expected_api_links = set()
     for link in links.values():
         lid, source, outslot, target, inslot, typ = link
         if source not in ns or target not in ns:
             raise ConversionError("broken node link")
+        if (isinstance(outslot, bool) or not isinstance(outslot, int) or outslot < 0 or
+                isinstance(inslot, bool) or not isinstance(inslot, int) or inslot < 0):
+            raise ConversionError("broken node port")
         try:
             src = ns[source]["outputs"][outslot]
             dst = ns[target]["inputs"][inslot]
@@ -444,196 +552,24 @@ def validate_graph(w, a):
             raise ConversionError("broken node port")
         if src["type"] != typ or dst["type"] != typ or lid not in (src["links"] or []) or dst["link"] != lid:
             raise ConversionError("inconsistent graph link")
-        if a[str(target)]["inputs"].get(dst["name"]) != [str(source), outslot]:
+        target_entry = a.get(str(target))
+        if not isinstance(target_entry, dict) or not isinstance(target_entry.get("inputs"), dict):
+            raise ConversionError("API node inputs invalid")
+        if target_entry["inputs"].get(dst["name"]) != [str(source), outslot]:
             raise ConversionError("API link does not match canvas")
+        expected_api_links.add((str(target), dst["name"], str(source), outslot))
+    for nid, entry in a.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("inputs"), dict):
+            raise ConversionError("API node inputs invalid")
+        for in_name, val in entry["inputs"].items():
+            if (isinstance(val, list) and len(val) == 2 and
+                    isinstance(val[0], str) and isinstance(val[1], int) and not isinstance(val[1], bool)):
+                if (nid, in_name, val[0], val[1]) not in expected_api_links:
+                    raise ConversionError("API link missing from canvas")
 
 
 
-def _render(value):
-    """Human-readable, unmodified recorded values (never reinterpret field units)."""
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, sort_keys=True)
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
-
-
-
-def _profile_events(data):
-    """Names of completed processing milestones as recorded in Draw Things XMP.
-
-    Profile entries document observed events, not their exact implementation.
-    Unrecognized profile structures are not grounds for assuming a second pass.
-    """
-    profile = data.get("profile")
-    timings = profile.get("timings") if isinstance(profile, dict) else None
-    if not isinstance(timings, list):
-        return set()
-    return {entry.get("name") for entry in timings
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str)}
-
-
-def _hires_fix_plan(data, v2, width, height, main_denoise):
-    """Plan a conservative standard-image two-pass graph; return (plan, reason).
-
-    Require both metadata configuration and explicit recorded second-pass
-    activity. Never infer a second sampler merely from stored/default settings.
-    Does not guess a model architecture or treat stage2Steps as Hires Fix steps.
-    """
-    # The structured v2 record is authoritative when it supplies this flag;
-    # a conflicting legacy field must not silently enable a second pass.
-    enabled = (v2["hiresFix"] is True) if isinstance(v2.get("hiresFix"), bool) else (data.get("hires_fix") is True)
-    if not enabled:
-        return None, "Hires Fix not enabled in structured configuration"
-    raw_w = v2.get("hiresFixWidth")
-    raw_h = v2.get("hiresFixHeight")
-    raw_strength = v2.get("hiresFixStrength", data.get("second_stage_strength"))
-    try:
-        if isinstance(raw_w, bool) or isinstance(raw_h, bool):
-            raise ValueError("boolean resolution")
-        first_w = int(raw_w)
-        first_h = int(raw_h)
-        if not (16 <= first_w < width and 16 <= first_h < height):
-            return None, "first-pass dimensions are not smaller than the target dimensions"
-        if first_w % 8 or first_h % 8 or width % 8 or height % 8:
-            return None, "first-pass or target dimensions are not multiples of eight"
-        strength = _as_float(raw_strength, "Hires Fix strength", 0, 1)
-        if strength <= 0:
-            return None, "Hires Fix strength is zero"
-    except (ValueError, TypeError, ConversionError, OverflowError):
-        return None, "Hires Fix dimensions or strength are missing/invalid"
-    if main_denoise != 1.0:
-        return None, "source-image denoising is used; original input is not embedded"
-    events = _profile_events(data)
-    necessary = {"sampling", "image_decoded", "second_pass_image_encoded", "second_pass_sampling"}
-    if not necessary.issubset(events):
-        return None, "recorded processing profile does not confirm a second sampling pass"
-    # A different selected refiner can affect sampling in ways the basic
-    # CheckpointLoaderSimple / KSampler graph cannot accurately represent.
-    refiner = v2.get("refinerModel") or data.get("refiner")
-    model = data.get("model") or v2.get("model")
-    if refiner and refiner != model:
-        return None, "a distinct refiner model is recorded; refiner behavior not reconstructed"
-    if v2.get("controls"):
-        return None, "control inputs are recorded and not available in the PNG"
-    return {"first_width": first_w, "first_height": first_h,
-            "target_width": width, "target_height": height, "strength": strength}, ""
-
-
-def _meaningful_untranslated(data, v2, png_dims, *, hires_plan=None, ckpt_to_safetensors=False, changed=None):
-    """Describe untranslated *recorded* settings without inferring DT internals.
-
-    The configuration is not a record of what necessarily executed. `profile`
-    event names are shown separately as recorded evidence, never as causal proof.
-    """
-    items = []
-    if changed is None:
-        changed = []
-
-    def display_name(value, category, label):
-        converted = _normalize_named_reference(value, category, ckpt_to_safetensors)
-        if converted != value:
-            changed.append((label, value, converted))
-        return converted
-
-    def add(title, pairs):
-        items.append((title, [(key, _render(val)) for key, val in pairs]))
-
-    if (v2.get("hiresFix") or data.get("hires_fix") is True) and hires_plan is None:
-        add("Hires Fix configuration (not reconstructed)", [
-            ("hiresFix", v2.get("hiresFix", data.get("hires_fix"))),
-            ("hiresFixWidth", v2.get("hiresFixWidth")),
-            ("hiresFixHeight", v2.get("hiresFixHeight")),
-            ("hiresFixStrength", v2.get("hiresFixStrength", data.get("second_stage_strength"))),
-        ])
-    if hires_plan is not None:
-        add("Hires Fix sampling differences (best-effort reconstruction)", [
-            ("second-pass random noise", "Draw Things RNG state is not recorded; ComfyUI reuses recorded seed"),
-            ("sampling equivalence", "ComfyUI's sampler and schedule may differ from Draw Things"),
-            ("decode/encode", "vanilla ComfyUI VAE used; exact Draw Things processing may differ"),
-        ])
-    refiner = v2.get("refinerModel") or data.get("refiner")
-    if refiner:
-        add("Refiner configuration (not reconstructed)", [
-            ("refinerModel", display_name(refiner, "refiner", "refinerModel")), ("refinerStart", v2.get("refinerStart", data.get("refiner_start"))),
-            ("stage2Steps (recorded; purpose not assumed)", v2.get("stage2Steps")),
-            ("stage2Guidance (recorded; purpose not assumed)", v2.get("stage2Guidance")),
-            ("stage2Shift (recorded; purpose not assumed)", v2.get("stage2Shift")),
-        ])
-    upscaler = v2.get("upscaler") or data.get("upscaler")
-    if upscaler:
-        add("Upscaling configuration (not reconstructed)", [
-            ("upscaler", display_name(upscaler, "upscaler", "upscaler")),
-            ("upscalerScaleFactor (raw recorded value)", v2.get("upscalerScaleFactor")),
-            ("stored PNG dimensions", "%d x %d" % png_dims),
-        ])
-    face = v2.get("faceRestoration") or data.get("face_restoration")
-    if face:
-        add("Face restoration configuration (not reconstructed)",
-            [("faceRestoration", display_name(face, "face", "faceRestoration"))])
-    if v2.get("tiledDiffusion"):
-        add("Tiled diffusion configuration (not reconstructed)", [
-            (key, v2.get(key)) for key in ("tiledDiffusion", "diffusionTileWidth",
-                                         "diffusionTileHeight", "diffusionTileOverlap")])
-    if v2.get("cfgZeroStar") or v2.get("cfgZeroInitSteps"):
-        add("CFG Zero Star (not reconstructed)", [
-            ("cfgZeroStar", v2.get("cfgZeroStar")),
-            ("cfgZeroInitSteps", v2.get("cfgZeroInitSteps")),
-        ])
-    if v2.get("zeroNegativePrompt") or data.get("zero_negative_prompt"):
-        add("Special negative-prompt conditioning (not reconstructed)", [
-            ("zeroNegativePrompt", v2.get("zeroNegativePrompt", data.get("zero_negative_prompt"))),
-        ])
-    if v2.get("colorCalibration") not in (None, "none", "disabled"):
-        add("Color calibration (not reconstructed)", [("colorCalibration", v2["colorCalibration"])])
-    shift = data.get("shift", v2.get("shift"))
-    if shift not in (None, 0, 0.0) or v2.get("resolutionDependentShift"):
-        add("Model shift (no generic KSampler equivalent)", [
-            ("shift", shift), ("resolutionDependentShift", v2.get("resolutionDependentShift")),
-        ])
-    if v2.get("guidanceEmbed") is not None or v2.get("speedUpWithGuidanceEmbed"):
-        add("Embedded guidance settings (not reconstructed)", [
-            ("guidanceEmbed", v2.get("guidanceEmbed")),
-            ("speedUpWithGuidanceEmbed", v2.get("speedUpWithGuidanceEmbed")),
-        ])
-    if data.get("seed_mode") not in (None, ""):
-        add("Draw Things seed mode (RNG may differ in ComfyUI)",
-            [("seed_mode", data["seed_mode"])])
-    if v2.get("controls"):
-        add("Control configuration (not reconstructed)",
-            [("controls", _normalized_controls_for_notes(v2["controls"], ckpt_to_safetensors, changed))])
-    if v2.get("teaCache"):
-        add("TeaCache settings (not reconstructed)", [
-            (k, v2.get(k)) for k in ("teaCache", "teaCacheStart", "teaCacheEnd",
-                                     "teaCacheThreshold", "teaCacheMaxSkipSteps")])
-    if v2.get("clipWeight") not in (None, 1, 1.0):
-        add("CLIP weight (not reconstructed)", [("clipWeight", v2["clipWeight"])])
-    if v2.get("separateClipL") or v2.get("separateOpenClipG") or v2.get("separateT5"):
-        add("Separate text encoders (not reconstructed)", [
-            (k, v2.get(k)) for k in ("separateClipL", "separateOpenClipG", "separateT5")])
-    if v2.get("batchCount") not in (None, 1):
-        add("Batch count (not reconstructed)", [("batchCount", v2["batchCount"])])
-    if data.get("strength", v2.get("strength", 1)) not in (None, 1, 1.0):
-        add("Input image/latent not available for denoising", [
-            ("strength", data.get("strength", v2.get("strength"))),
-            ("limitation", "Empty latent is a best-effort graph, not the original input"),
-        ])
-    profile = data.get("profile")
-    if isinstance(profile, dict) and isinstance(profile.get("timings"), list):
-        events = [event.get("name") for event in profile["timings"]
-                  if isinstance(event, dict) and isinstance(event.get("name"), str)]
-        extra = [name for name in events if name in {
-            "second_pass_image_encoded", "second_pass_sampling", "second_pass_image_decoded",
-            "image_encoded", "image_upscaled", "face_restored"}]
-        if extra:
-            add("Named events found in recorded processing profile (not replayed)",
-                [("profile event", name) for name in extra])
-    return items
-
-
-# The following helpers affect only canvas presentation. They never alter the
-# Draw Things metadata, the reconstructed processing graph, or API prompt.
-NOTE_LINE_LIMIT = 25  # Keep each note readable even with extensive metadata.
+# Canvas Note sizing and wrapping helpers.
 NOTE_LINE_WIDTH = 54  # Wrap for compact columns, without omitting information.
 NOTE_MIN_WIDTH = 270
 NOTE_MAX_WIDTH = 445
@@ -643,13 +579,6 @@ NOTE_SIDE_PADDING = 38
 NOTE_MIN_HEIGHT = 80
 NOTE_HEIGHT_BASE = 44  # Title bar and compact text-widget padding.
 NOTE_LINE_HEIGHT = 15  # Estimated ComfyUI default Note textarea line pitch.
-NOTE_COLUMNS = 3  # Informational-only PARTIAL workflows.
-NOTE_X_SPACING = 40  # Gap between content-fitted columns, not absolute pitch.
-NOTE_Y_SPACING = 26
-NOTE_LEFT_GAP = 95  # Keep notes comfortably clear of checkpoint inputs.
-NOTE_COLUMN_GAP = 38
-NOTE_TARGET_COLUMN_HEIGHT = 950  # Balance notes independently of the functional graph height.
-
 
 def _note_size(title, body):
     """Return (width, height) using the visible lines rather than fixed size.
@@ -672,721 +601,12 @@ def _note_wrap(line):
     if len(line) <= NOTE_LINE_WIDTH:
         return [line]
     leading = len(line) - len(line.lstrip(" "))
-    prefix = " " * max(leading, 3)
+    prefix = " " * min(max(leading, 3), NOTE_LINE_WIDTH // 2)
     # A long individual metadata value may contain no word breaks (e.g. JSON).
     return textwrap.wrap(line, width=NOTE_LINE_WIDTH,
                          subsequent_indent=prefix,
                          break_long_words=True, break_on_hyphens=False,
                          replace_whitespace=False, drop_whitespace=False) or [line]
-
-
-def _note_topic(title):
-    """Choose a human-readable area of the canvas without reinterpreting data."""
-    if title.startswith(("Hires Fix", "Refiner configuration")):
-        return "Hires Fix & Refiner"
-    if title.startswith(("Upscaling", "Face restoration")):
-        return "Upscaling & Restoration"
-    if title.startswith(("Tiled diffusion", "Tiled VAE")):
-        return "Tiling & Decoding"
-    if title.startswith(("LoRA ", "Refiner-only LoRA", "All-stage LoRA", "Unmapped LoRA")):
-        return "LoRA Details"
-    if title.startswith("Named events found"):
-        return "Processing Profile"
-    if title.startswith(("CFG Zero Star", "Special negative-prompt", "Model shift",
-                         "Embedded guidance", "Draw Things seed mode")):
-        return "Sampling & Guidance"
-    return "Other Recorded Settings"
-
-
-def _notes_text(items):
-    """Show recorded fields with just one blank line between sections.
-
-    Node titles and the section headings already make the context clear;
-    repeating several disclaimer lines in every Note wastes canvas space.
-    Original complete metadata remains in the source XMP regardless.
-    """
-    lines = []
-    for title, pairs in items:
-        if lines:
-            lines.append("")
-        lines.extend(_note_wrap(title))
-        for key, value in pairs:
-            if value != "None":
-                lines.extend(_note_wrap("  %s: %s" % (key, value)))
-    return "\n".join(lines)
-
-
-def _make_note_pages(items):
-    """Return labeled Note texts, preserving all informational sections.
-
-    Small workflows get a single Note. Larger ones get topical Notes. Very
-    long sections (e.g. a serialized control setting) paginate instead of
-    producing invisible text below the bottom of a capped Note widget.
-    """
-    all_text = _notes_text(items)
-    if len(all_text.splitlines()) <= NOTE_LINE_LIMIT:
-        return [("Additional Draw Things settings", all_text)]
-
-    topics = {}
-    for heading, pairs in items:
-        topics.setdefault(_note_topic(heading), []).append((heading, pairs))
-    pages = []
-    intro = []
-    for topic, sections in topics.items():
-        # Page sections on whole field boundaries where possible. If a single
-        # field is exceptionally long, repeat the heading on continued pages.
-        bodies = []
-        body = list(intro)
-        for heading, pairs in sections:
-            fields = []
-            for key, value in pairs:
-                if value != "None":
-                    fields.extend(_note_wrap("  %s: %s" % (key, value)))
-            # Never place a section heading as the last line on a page.
-            remaining = list(fields)
-            continuation = False
-            if not remaining:
-                remaining = ["  (no recorded values)"]
-            while remaining:
-                header = heading + (" (continued)" if continuation else "")
-                heading_lines = _note_wrap(header)
-                available = NOTE_LINE_LIMIT - len(body) - len(heading_lines)
-                if available < 2:
-                    bodies.append("\n".join(body).rstrip())
-                    body = list(intro)
-                    available = NOTE_LINE_LIMIT - len(body) - len(heading_lines)
-                # Reserve a spacer only when it fits; content never truncates.
-                taken = remaining[:available]
-                remaining = remaining[len(taken):]
-                body.extend(heading_lines)
-                body.extend(taken)
-                if len(body) < NOTE_LINE_LIMIT:
-                    body.append("")
-                if remaining:
-                    bodies.append("\n".join(body).rstrip())
-                    body = list(intro)
-                    continuation = True
-        if len(body) > len(intro):
-            bodies.append("\n".join(body).rstrip())
-        for i, note_body in enumerate(bodies, 1):
-            name = "Draw Things - " + topic
-            if len(bodies) > 1:
-                name += " (%d/%d)" % (i, len(bodies))
-            pages.append((name, note_body))
-    return pages
-
-
-def _add_note_grid(graph, pages, top, single_x=None):
-    """Fit a Note-only PARTIAL workflow to content-based column widths."""
-    if not pages:
-        return
-    columns = 1 if len(pages) == 1 else NOTE_COLUMNS
-    column_widths = [max((_note_size(title, body)[0]
-                          for j, (title, body) in enumerate(pages) if j % columns == col),
-                         default=NOTE_MIN_WIDTH) for col in range(columns)]
-    xs = [single_x if single_x is not None else 40]
-    for col in range(1, columns):
-        xs.append(xs[-1] + column_widths[col - 1] + NOTE_X_SPACING)
-    for start in range(0, len(pages), columns):
-        row = pages[start:start + columns]
-        heights = []
-        for col, (title, body) in enumerate(row):
-            nid = graph.note(title, body, [xs[col], top])
-            heights.append(graph.nodes[nid - 1]["size"][1])
-        top += max(heights) + NOTE_Y_SPACING
-
-
-def _add_notes_left_of_workflow(graph, pages):
-    """Height-balance narrow Note columns to the left of the functional graph.
-
-    Earlier versions filled a column until an arbitrary limit was reached,
-    potentially leaving just one orphan Note in a second column. The number
-    of columns is now chosen from the *total Note text height*, independently
-    of the functional canvas height (which changes when Hires Fix is present).
-    A contiguous partition minimizes column height disparities without
-    dropping, reordering, or rewriting any informational text. Rightmost
-    column contains the earliest topics, same reading order as before.
-    """
-    if not pages:
-        return
-    functional = [n for n in graph.nodes if n["type"] != "Note"]
-    left = min(n["pos"][0] for n in functional)
-    top = min(n["pos"][1] for n in functional)
-    sizes = [_note_size(title, body) for title, body in pages]
-    n = len(pages)
-    total_height = sum(h for _, h in sizes) + NOTE_Y_SPACING * (n - 1)
-    num_columns = min(n, max(1, math.ceil(total_height / NOTE_TARGET_COLUMN_HEIGHT)))
-
-    # DP balances actual displayed Note heights; no arbitrary overflow rule or
-    # large fixed width. Each column consists of consecutive Note sections.
-    # Computing optimal splits avoids one almost-empty column when 7 topics
-    # are close to the height cutoff. Cost is deviation from equal heights.
-    from functools import lru_cache
-    prefix = [0]
-    for width, height in sizes:
-        prefix.append(prefix[-1] + height)
-
-    def column_height(start, end):
-        return prefix[end] - prefix[start] + NOTE_Y_SPACING * (end - start - 1)
-
-    target = (sum(height for _, height in sizes) + NOTE_Y_SPACING * (n - num_columns)) / num_columns
-
-    @lru_cache(None)
-    def fit(start, left_columns):
-        if left_columns == 1:
-            return (column_height(start, n) - target) ** 2, (n,)
-        best = None
-        # Leave at least one Note for each remaining column.
-        for end in range(start + 1, n - left_columns + 2):
-            tail_cost, tail_boundaries = fit(end, left_columns - 1)
-            score = (column_height(start, end) - target) ** 2 + tail_cost
-            candidate = score, (end,) + tail_boundaries
-            if best is None or candidate < best:
-                best = candidate
-        return best
-
-    boundaries = fit(0, num_columns)[1]
-    right_edge = left - NOTE_LEFT_GAP
-    start = 0
-    for end in boundaries:
-        width = max(w for w, _ in sizes[start:end])
-        x = right_edge - width
-        y = top
-        for (title, body), (_, height) in zip(pages[start:end], sizes[start:end]):
-            graph.note(title, body, [x, y])
-            y += height + NOTE_Y_SPACING
-        right_edge = x - NOTE_COLUMN_GAP
-        start = end
-
-
-def _display_normalized_partial(data, enabled):
-    """For PARTIAL Note-only workflows, selectively normalize known file keys.
-
-    This is a deep-copied display view. The parsed original and source PNG XMP
-    are never changed, and non-filename configuration values stay untouched.
-    """
-    if not enabled:
-        return data, 0
-    shown = copy.deepcopy(data)
-    changed = []
-
-    def change(d, key, category):
-        if isinstance(d, dict) and isinstance(d.get(key), str):
-            before = d[key]
-            after = _normalize_named_reference(before, category, True)
-            if after != before:
-                d[key] = after
-                changed.append((key, before, after))
-
-    def loras(d, key):
-        if not isinstance(d, dict) or not isinstance(d.get(key), list):
-            return
-        for entry in d[key]:
-            if isinstance(entry, dict):
-                change(entry, "file", "lora")
-                change(entry, "model", "lora")
-
-    for d in (shown, shown.get("v2", {})):
-        change(d, "model", "checkpoint")
-        change(d, "refinerModel", "refiner")
-        change(d, "refiner", "refiner")
-        change(d, "upscaler", "upscaler")
-        change(d, "faceRestoration", "face")
-        change(d, "face_restoration", "face")
-        loras(d, "loras")
-        loras(d, "lora")
-        if isinstance(d, dict) and "controls" in d:
-            d["controls"] = _normalized_controls_for_notes(d["controls"], True, changed)
-    return shown, len(changed)
-
-
-def informational_workflow(data, png_dims, reason, *, ckpt_to_safetensors=False):
-    """Canvas-only Notes when no generation-node topology is constructed."""
-    g = Graph()
-    shown, adjusted = _display_normalized_partial(data, ckpt_to_safetensors)
-    raw = json.dumps(shown, ensure_ascii=True, indent=2)
-    # Display the *full* recorded JSON, but split it across readable panels.
-    wrapped = []
-    for line in raw.splitlines():
-        wrapped.extend(_note_wrap(line))
-    max_body_lines = NOTE_LINE_LIMIT - 4
-    segments = [wrapped[i:i + max_body_lines]
-                for i in range(0, len(wrapped), max_body_lines)] or [[]]
-    panels = []
-    for n, segment in enumerate(segments, 1):
-        title = "Draw Things PARTIAL (information only)"
-        if len(segments) > 1:
-            title += " (%d/%d)" % (n, len(segments))
-        body = ("No executable workflow was reconstructed.\n"
-                "Reason: %s\n" % reason +
-                ("Filenames normalized for display; original XMP unchanged.\n\n"
-                 if adjusted else "Original Draw Things XMP/JSON unchanged.\n\n") +
-                "\n".join(segment))
-        panels.append((title, body))
-    _add_note_grid(g, panels, 80)
-    w, api = g.finish()
-    warnings = [reason]
-    if adjusted:
-        warnings.append("ComfyUI filenames: %d named reference(s) normalized in PARTIAL Notes; original XMP unchanged" % adjusted)
-    return w, api, warnings
-
-def _comfy_model_filename(recorded_filename, ckpt_to_safetensors=False, *, is_lora=False):
-    """Optionally restore ComfyUI model or LoRA filenames from Draw Things names.
-
-    A Draw Things-imported checkpoint named 'model.safetensors' may appear as
-    'model_f16.ckpt', and an imported LoRA named 'name.safetensors' may appear
-    as 'name_lora_f16.ckpt'. Remove the appropriate *whole suffix*, based on
-    whether the reference is a LoRA or a checkpoint, rather than blindly
-    replacing the extension. Plain .ckpt names retain the established fallback.
-    Match only final filename suffixes, case-insensitively, preserving paths.
-    Original Draw Things XMP remains unchanged; categorized Notes may be normalized.
-    """
-    if ckpt_to_safetensors and isinstance(recorded_filename, str):
-        low = recorded_filename.lower()
-        if is_lora and low.endswith("_lora_f16.ckpt") and len(recorded_filename) > len("_lora_f16.ckpt"):
-            return recorded_filename[:-len("_lora_f16.ckpt")] + ".safetensors"
-        if low.endswith("_f16.ckpt") and len(recorded_filename) > len("_f16.ckpt"):
-            return recorded_filename[:-len("_f16.ckpt")] + ".safetensors"
-        if low.endswith(".ckpt"):
-            return recorded_filename[:-len(".ckpt")] + ".safetensors"
-    return recorded_filename
-
-
-
-def _normalize_named_reference(value, category, enabled):
-    """Return a *display/output-only* filename under the optional filename-normalization flag.
-
-    Not a reverse-engineering claim about the original import file. Only
-    normalize a file whose type and naming convention are sufficiently known.
-    Missing/uncertain formats remain untouched, for manual choice in ComfyUI.
-    Existing .safetensors/.pth/.pt/.bin values are never changed.
-    """
-    if not enabled or not isinstance(value, str):
-        return value
-    low = value.lower()
-    if not low.endswith(".ckpt"):
-        return value
-    if category in ("checkpoint", "refiner", "lora"):
-        return _comfy_model_filename(value, True, is_lora=(category == "lora"))
-
-    # The DT import convention _f16.ckpt is not exclusive to safetensors.
-    # Recognized ESRGAN-style upscalers and known face restorers commonly use
-    # .pth in ComfyUI. Do not pretend that every custom model was a .pth file.
-    if category in ("upscaler", "face"):
-        stem = value[:-len("_f16.ckpt")] if low.endswith("_f16.ckpt") else None
-        if stem is None or not stem:
-            return value
-        filename = re.split(r"[/\\]", stem)[-1].lower()
-        if category == "upscaler":
-            known = ("realesrgan", "real_esrgan", "realesrnet", "esrgan", "remacri", "4x_", "2x_", "ultrasharp", "swinir", "bsrgan")
-        else:
-            known = ("restoreformer", "codeformer", "gfpgan")
-        if filename == "remacri_original":
-            # A commonly distributed original is remacri_original.pt.
-            return stem + ".pt"
-        if filename.startswith(known):
-            return stem + ".pth"
-        return value
-
-    if category == "control":
-        # Classic SD1.x ControlNet v1.1 was traditionally distributed as .pth;
-        # most newer user-imported conditioning models use .safetensors. The
-        # latter is a best-effort convention, not proof of original format.
-        basename = re.split(r"[/\\]", value)[-1].lower()
-        is_legacy_pth = (basename.startswith(("control_v11", "control_v10")) or
-                         basename.startswith("control_v1_"))
-        ext = ".pth" if is_legacy_pth else ".safetensors"
-        if low.endswith("_f16.ckpt") and len(value) > len("_f16.ckpt"):
-            return value[:-len("_f16.ckpt")] + ext
-        return value[:-len(".ckpt")] + ext
-    return value
-
-
-def _normalized_controls_for_notes(value, enabled, changed):
-    """Only rewrite explicit controls[].file fields, never input-image files.
-
-    Control entries may have arbitrary nested options, mask filenames or image
-    settings; those are not model references and must be retained verbatim.
-    """
-    if not isinstance(value, list):
-        return value
-    result = []
-    for entry in value:
-        if not isinstance(entry, dict):
-            result.append(entry)
-            continue
-        out = dict(entry)
-        original = entry.get("file")
-        if isinstance(original, str):
-            converted = _normalize_named_reference(original, "control", enabled)
-            if converted != original:
-                out["file"] = converted
-                changed.append(("controls[].file", original, converted))
-        result.append(out)
-    return result
-
-
-def build_workflow(data, png_dims, *, ckpt_to_safetensors=False):
-    v2 = data.get("v2") if isinstance(data.get("v2"), dict) else {}
-    warnings = []
-    model = data.get("model") or v2.get("model")
-    if not isinstance(model, str) or not model.strip():
-        raise ConversionError("Draw Things checkpoint/model filename missing")
-    if not any(model.lower().endswith(ext) for ext in (".ckpt", ".safetensors", ".pt", ".pth", ".bin")):
-        warnings.append("model name does not have a typical ComfyUI checkpoint extension; name retained verbatim")
-    prompts = (str(data.get("c", "")), str(data.get("uc", "")))
-    if not data.get("c") and "c" not in data:
-        raise ConversionError("Draw Things positive prompt missing")
-    size = data.get("size")
-    wh = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(size or ""))
-    width = v2.get("width", int(wh.group(1)) if wh else png_dims[0])
-    height = v2.get("height", int(wh.group(2)) if wh else png_dims[1])
-    width = _as_int(width, "width", 16, 65536)
-    height = _as_int(height, "height", 16, 65536)
-    if (width, height) != png_dims:
-        warnings.append("generation size %dx%d differs from stored PNG %dx%d" % (width, height, *png_dims))
-    seed = _as_int(data.get("seed", v2.get("seed")), "seed", 0, 2**64 - 1)
-    steps = _as_int(data.get("steps", v2.get("steps")), "steps", 1, 100000)
-    cfg = _as_float(data.get("scale", v2.get("guidanceScale")), "guidance scale", 0, 1000)
-    denoise = _as_float(data.get("strength", v2.get("strength", 1.0)), "strength", 0.0, 1.0)
-    sampler, scheduler = sampler_mapping(data.get("sampler", ""), warnings)
-    batch = _as_int(v2.get("batchSize", 1), "batch size", 1, 4096)
-    if v2.get("batchCount", 1) not in (None, 1):
-        warnings.append("Draw Things batch count is not reconstructed (batch size is preserved)")
-    if denoise < 1:
-        warnings.append("strength below 1: source image/latent is not embedded; empty-latent workflow is only an approximation")
-    if data.get("shift", v2.get("shift")) not in (None, 0, 0.0):
-        warnings.append("model-specific shift is not applied by the generic vanilla ComfyUI graph")
-    if v2.get("resolutionDependentShift"):
-        warnings.append("resolution-dependent model shift is not reconstructed")
-    if v2.get("guidanceEmbed") is not None or v2.get("speedUpWithGuidanceEmbed"):
-        warnings.append("model-specific embedded guidance is not mapped; KSampler CFG may differ")
-    hires_plan, hires_reason = _hires_fix_plan(data, v2, width, height, denoise)
-    if hires_plan:
-        warnings.append("Hires Fix: reconstructed two-pass decode/bilinear-scale/encode/sampling sequence (best effort)")
-        warnings.append("Hires Fix second sampler reuses recorded seed; original second-pass RNG state unavailable")
-    elif v2.get("hiresFix") or data.get("hires_fix") is True:
-        warnings.append("Draw Things Hires Fix not reconstructed: " + hires_reason)
-    if v2.get("tiledDiffusion"):
-        warnings.append("tiled diffusion is not reconstructed; original settings remain in XMP")
-    if v2.get("controls"):
-        warnings.append("ControlNet/control inputs are not reconstructed; source control images are unavailable")
-    if v2.get("separateClipL") or v2.get("separateOpenClipG") or v2.get("separateT5"):
-        warnings.append("separate text-encoder settings are not reconstructed")
-    if v2.get("numFrames", 1) not in (1, 0, None) and (v2.get("causalInference") or v2.get("id") not in (None, 0)):
-        warnings.append("video/multiframe architecture not represented by still-image latent workflow")
-    if v2.get("cfgZeroStar") or v2.get("cfgZeroInitSteps"):
-        warnings.append("CFG-zero-star settings are not reconstructed")
-    if v2.get("teaCache"):
-        warnings.append("TeaCache acceleration settings are not reconstructed")
-    if v2.get("zeroNegativePrompt"):
-        warnings.append("special zero-negative-prompt conditioning is not reconstructed")
-    if v2.get("clipWeight") not in (None, 1, 1.0):
-        warnings.append("Draw Things CLIP weight is not reconstructed")
-    if v2.get("colorCalibration") not in (None, "none", "disabled"):
-        warnings.append("Draw Things color calibration is not reconstructed")
-    if data.get("seed_mode"):
-        warnings.append("Draw Things seed mode may use a different RNG from ComfyUI")
-
-    # Optional filename mapping changes generated ComfyUI metadata only.
-    # The original Draw Things XMP is always preserved verbatim.
-    mapped_references = 0
-    output_model = _comfy_model_filename(model, ckpt_to_safetensors)
-    mapped_references += (output_model != model)
-    graph = Graph()
-    load = graph.add("CheckpointLoaderSimple", "Draw Things Checkpoint", [-920, 140],
-                     [], [("MODEL", "MODEL"), ("CLIP", "CLIP"), ("VAE", "VAE")],
-                     {"ckpt_name": output_model}, [output_model])
-    model_out, clip_out = load, load
-    loras = v2.get("loras") if isinstance(v2.get("loras"), list) else data.get("lora", [])
-    if not isinstance(loras, list):
-        loras = []
-    extra_lora_notes = []
-    for i, entry in enumerate(loras):
-        if not isinstance(entry, dict):
-            warnings.append("LoRA entry %d is malformed; retained in XMP, not applied" % (i + 1))
-            extra_lora_notes.append(("LoRA %d (malformed)" % (i + 1), entry))
-            continue
-        name = entry.get("file") or entry.get("model")
-        if not isinstance(name, str) or not name:
-            warnings.append("LoRA %d has no filename; retained in XMP, not applied" % (i + 1))
-            extra_lora_notes.append(("LoRA %d (no filename)" % (i + 1), entry))
-            continue
-        if "weight" not in entry:
-            warnings.append("LoRA %s has no recorded weight; not inventing one" % name)
-            extra_lora_notes.append(("LoRA without weight: " + name, entry))
-            continue
-        try:
-            strength = _as_float(entry["weight"], "LoRA weight", -1000, 1000)
-        except ConversionError:
-            warnings.append("LoRA %s has an invalid recorded weight; omitted from graph" % name)
-            extra_lora_notes.append(("LoRA invalid weight: " + name, entry))
-            continue
-        # Draw Things modes describe *generation stages*, NOT model-vs-CLIP.
-        # The converter does not construct a refiner stage; 'refiner' entries must
-        # never be connected to the base checkpoint. Weights are passed through.
-        mode = entry.get("mode")
-        if mode not in ("all", "base", "refiner"):
-            warnings.append("LoRA %s has unrecognized/missing stage mode %r; not applied" % (name, mode))
-            extra_lora_notes.append(("Unmapped LoRA stage mode: " + name, entry))
-            continue
-        if mode == "refiner":
-            warnings.append("refiner-only LoRA %s retained in XMP; refiner graph not reconstructed" % name)
-            extra_lora_notes.append(("Refiner-only LoRA: " + name, entry))
-            continue
-        output_lora = _comfy_model_filename(name, ckpt_to_safetensors, is_lora=True)
-        mapped_references += (output_lora != name)
-        fields = {"lora_name": output_lora, "strength_model": strength, "strength_clip": strength}
-        node = graph.add("LoraLoader", "Draw Things LoRA %d (%s)" % (i + 1, mode),
-                         [0, 0], [("model", "MODEL"), ("clip", "CLIP")],
-                         [("MODEL", "MODEL"), ("CLIP", "CLIP")], fields)
-        graph.connect(model_out, "MODEL", node, "model")
-        graph.connect(clip_out, "CLIP", node, "clip")
-        model_out, clip_out = node, node
-        if mode == "all" and v2.get("refinerModel"):
-            extra_lora_notes.append(("All-stage LoRA; refiner stage not reconstructed: " + name, entry))
-
-    skip = _as_int(v2.get("clipSkip", 1), "CLIP skip", 1, 100)
-    if skip > 1:
-        node = graph.add("CLIPSetLastLayer", "Draw Things CLIP Skip", [-240, 50],
-                         [("clip", "CLIP")], [("CLIP", "CLIP")],
-                         {"stop_at_clip_layer": -skip}, [-skip])
-        graph.connect(clip_out, "CLIP", node, "clip")
-        clip_out = node
-        warnings.append("CLIP skip mapping is model-dependent")
-
-    pos_node = graph.add("CLIPTextEncode", "Draw Things Positive", [-120, -270],
-                         [("clip", "CLIP")], [("CONDITIONING", "CONDITIONING")],
-                         {"text": prompts[0]}, [prompts[0]])
-    neg_node = graph.add("CLIPTextEncode", "Draw Things Negative", [-120, -30],
-                         [("clip", "CLIP")], [("CONDITIONING", "CONDITIONING")],
-                         {"text": prompts[1]}, [prompts[1]])
-    graph.connect(clip_out, "CLIP", pos_node, "clip")
-    graph.connect(clip_out, "CLIP", neg_node, "clip")
-    latent_width = hires_plan["first_width"] if hires_plan else width
-    latent_height = hires_plan["first_height"] if hires_plan else height
-    latent = graph.add("EmptyLatentImage", "Draw Things Latent", [-160, 250], [],
-                       [("LATENT", "LATENT")],
-                       {"width": latent_width, "height": latent_height, "batch_size": batch})
-    sample_fields = {"seed": seed, "steps": steps, "cfg": cfg,
-                     "sampler_name": sampler, "scheduler": scheduler, "denoise": denoise}
-    sampler_node = graph.add("KSampler", "Draw Things First Pass" if hires_plan else "Draw Things Sampling", [280, 50],
-                             [("model", "MODEL"), ("positive", "CONDITIONING"),
-                              ("negative", "CONDITIONING"), ("latent_image", "LATENT")],
-                             [("LATENT", "LATENT")], sample_fields,
-                             [seed, "fixed", steps, cfg, sampler, scheduler, denoise])
-    graph.connect(model_out, "MODEL", sampler_node, "model")
-    graph.connect(pos_node, "CONDITIONING", sampler_node, "positive")
-    graph.connect(neg_node, "CONDITIONING", sampler_node, "negative")
-    graph.connect(latent, "LATENT", sampler_node, "latent_image")
-
-    tiled = bool(data.get("tiled_decoding", v2.get("tiledDecoding", False)))
-    if tiled:
-        tw = _as_int(data.get("decoding_tile_width", v2.get("decodingTileWidth", 512)), "decoding tile width", 64, 4096)
-        th = _as_int(data.get("decoding_tile_height", v2.get("decodingTileHeight", tw)), "decoding tile height", 64, 4096)
-        overlap = _as_int(data.get("decoding_tile_overlap", v2.get("decodingTileOverlap", 64)), "decoding tile overlap", 0, 4096)
-        if tw != th:
-            warnings.append("rectangular tiled decoding approximated by square ComfyUI tiles")
-        tile_size = max(tw, th)
-        if tile_size % 32:
-            rounded = max(64, min(4096, round(tile_size / 32) * 32))
-            warnings.append("VAE tile size rounded to ComfyUI's 32-pixel step")
-            tile_size = rounded
-        if overlap % 32:
-            overlap = max(0, min(4096, round(overlap / 32) * 32))
-            warnings.append("VAE tile overlap rounded to ComfyUI's 32-pixel step")
-        decode_kind = "VAEDecodeTiled"
-        decode_fields = {"tile_size": tile_size, "overlap": overlap,
-                         "temporal_size": 64, "temporal_overlap": 8}
-        decode_widgets = [tile_size, overlap, 64, 8]
-    else:
-        decode_kind = "VAEDecode"
-        decode_fields, decode_widgets = {}, []
-    if hires_plan:
-        # The published ordinary Draw Things pipeline decodes the first result,
-        # resizes it with bilinear interpolation, re-encodes it, then samples.
-        # Do not substitute a third-party upscaler or invent stage2Steps.
-        first_decode = graph.add("VAEDecode", "Draw Things First Pass Decode", [690, 110],
-                                 [("samples", "LATENT"), ("vae", "VAE")],
-                                 [("IMAGE", "IMAGE")], {}, [])
-        graph.connect(sampler_node, "LATENT", first_decode, "samples")
-        graph.connect(load, "VAE", first_decode, "vae")
-        scale_fields = {"upscale_method": "bilinear", "width": width,
-                        "height": height, "crop": "center"}
-        scaled = graph.add("ImageScale", "Draw Things Hires Fix Resize", [1050, 110],
-                           [("image", "IMAGE")], [("IMAGE", "IMAGE")],
-                           scale_fields, ["bilinear", width, height, "center"])
-        graph.connect(first_decode, "IMAGE", scaled, "image")
-        encoded = graph.add("VAEEncode", "Draw Things Hires Fix Encode", [1440, 110],
-                            [("pixels", "IMAGE"), ("vae", "VAE")],
-                            [("LATENT", "LATENT")], {}, [])
-        graph.connect(scaled, "IMAGE", encoded, "pixels")
-        graph.connect(load, "VAE", encoded, "vae")
-        second_fields = {"seed": seed, "steps": steps, "cfg": cfg,
-                         "sampler_name": sampler, "scheduler": scheduler,
-                         "denoise": hires_plan["strength"]}
-        second = graph.add("KSampler", "Draw Things Hires Fix Second Pass", [1830, 110],
-                           [("model", "MODEL"), ("positive", "CONDITIONING"),
-                            ("negative", "CONDITIONING"), ("latent_image", "LATENT")],
-                           [("LATENT", "LATENT")], second_fields,
-                           [seed, "fixed", steps, cfg, sampler, scheduler, hires_plan["strength"]])
-        graph.connect(model_out, "MODEL", second, "model")
-        graph.connect(pos_node, "CONDITIONING", second, "positive")
-        graph.connect(neg_node, "CONDITIONING", second, "negative")
-        graph.connect(encoded, "LATENT", second, "latent_image")
-        decode = graph.add(decode_kind, "Draw Things Final Decode", [2260, 110],
-                           [("samples", "LATENT"), ("vae", "VAE")],
-                           [("IMAGE", "IMAGE")], decode_fields, decode_widgets)
-        graph.connect(second, "LATENT", decode, "samples")
-        graph.connect(load, "VAE", decode, "vae")
-    else:
-        decode = graph.add(decode_kind, "Draw Things Decode", [690, 110],
-                           [("samples", "LATENT"), ("vae", "VAE")],
-                           [("IMAGE", "IMAGE")], decode_fields, decode_widgets)
-        graph.connect(sampler_node, "LATENT", decode, "samples")
-        graph.connect(load, "VAE", decode, "vae")
-    save = graph.add("SaveImage", "Save Image", [1030, 110],
-                     [("images", "IMAGE")], [], {"filename_prefix": "DrawThings_ComfyUI"})
-    graph.connect(decode, "IMAGE", save, "images")
-
-    # Position native ComfyUI nodes in two clean sampling stages when Hires Fix
-    # is documented; otherwise preserve default canvas positions.
-    lora_nodes = [node for node in graph.nodes if node["type"] == "LoraLoader"]
-    has_clip_skip = any(node["type"] == "CLIPSetLastLayer" for node in graph.nodes)
-    prompts_x = 1080 if lora_nodes or has_clip_skip else 560
-    if has_clip_skip:
-        prompts_x += 390
-    x_by_type = {
-        "CheckpointLoaderSimple": (40, 170),
-        "CLIPTextEncode": (prompts_x, -60),
-        "EmptyLatentImage": (prompts_x, 590),
-        "KSampler": (prompts_x + 560, 200),
-        "VAEDecode": (prompts_x + 1070, 200),
-        "VAEDecodeTiled": (prompts_x + 1070, 200),
-        "SaveImage": (prompts_x + 1560, 200),
-        "CLIPSetLastLayer": (prompts_x - 450, 150),
-    }
-    if hires_plan:
-        # Keep the initial decoding/resize/encode path on the upper row,
-        # with second-pass sampling, final decoding, and saving directly
-        # below the main graph rather than far to the lower right.
-        x_by_type.update({
-            "VAEDecode": (prompts_x + 1025, 200),
-            "VAEDecodeTiled": (prompts_x + 1025, 200),
-            "ImageScale": (prompts_x + 1475, 200),
-            "VAEEncode": (prompts_x + 1930, 200),
-            "SaveImage": (prompts_x + 1490, 850),
-        })
-    prompt_index = 0
-    for node in graph.nodes:
-        kind = node["type"]
-        if kind == "LoraLoader":
-            slot = lora_nodes.index(node)
-            node["pos"] = [530, 20 + slot * 300]
-            node["size"] = [380, 240]
-        elif kind in x_by_type:
-            x, y = x_by_type[kind]
-            if kind == "CLIPTextEncode":
-                y += prompt_index * 320
-                prompt_index += 1
-            if hires_plan:
-                if kind == "KSampler" and node["title"].endswith("Second Pass"):
-                    x, y = prompts_x + 560, 820
-                elif kind in ("VAEDecode", "VAEDecodeTiled") and node["title"].endswith("Final Decode"):
-                    x, y = prompts_x + 1035, 850
-            node["pos"] = [x, y]
-            node["size"] = {
-                "CheckpointLoaderSimple": [380, 170],
-                "CLIPTextEncode": [435, 270],
-                "EmptyLatentImage": [360, 205],
-                "KSampler": [375, 355],
-                "VAEDecode": [350, 180],
-                "VAEDecodeTiled": [360, 225],
-                "ImageScale": [355, 220],
-                "VAEEncode": [355, 180],
-                "SaveImage": [365, 180],
-                "CLIPSetLastLayer": [365, 180],
-            }[kind]
-
-    note_filename_changes = []
-    untranslated = _meaningful_untranslated(
-        data, v2, png_dims, hires_plan=hires_plan,
-        ckpt_to_safetensors=ckpt_to_safetensors, changed=note_filename_changes)
-    for label, original_entry in extra_lora_notes:
-        # Even a refiner-only, malformed or unresolved LoRA may
-        # have an identifiable .ckpt filename. Normalize its NOTE display but
-        # never apply it to the wrong generation stage or edit the source XMP.
-        display_entry = original_entry
-        note_label = label
-        if ckpt_to_safetensors and isinstance(original_entry, dict):
-            display_entry = dict(original_entry)
-            for key in ("file", "model"):
-                recorded = original_entry.get(key)
-                if isinstance(recorded, str):
-                    display = _normalize_named_reference(recorded, "lora", True)
-                    if display != recorded:
-                        note_filename_changes.append(("LoRA " + key, recorded, display))
-                        display_entry[key] = display
-                        note_label = note_label.replace(recorded, display)
-        field_label = "LoRA entry (normalized filenames)" if display_entry is not original_entry else "original LoRA entry"
-        untranslated.append((note_label, [(field_label, _render(display_entry))]))
-    mapped_references += len(note_filename_changes)
-    if tiled and (tw != th or v2.get("decodingTileOverlap") != overlap):
-        untranslated.append(("Tiled VAE decoding approximation", [
-            ("recorded decodingTileWidth", _render(tw)),
-            ("recorded decodingTileHeight", _render(th)),
-            ("recorded decodingTileOverlap", _render(data.get("decoding_tile_overlap", v2.get("decodingTileOverlap")))),
-            ("ComfyUI square tile size", _render(tile_size)),
-            ("ComfyUI overlap", _render(overlap)),
-        ]))
-    if untranslated:
-        pages = _make_note_pages(untranslated)
-        _add_notes_left_of_workflow(graph, pages)
-        warnings.append("%d untranslated setting group(s) documented in %d ComfyUI Note(s)" %
-                        (len(untranslated), len(pages)))
-    if mapped_references:
-        warnings.append("ComfyUI filenames: %d named .ckpt reference(s) normalized in functional nodes and/or informational Notes; output formats depend on category (.safetensors/.pth); original XMP unchanged" % mapped_references)
-    w, a = graph.finish()
-    return w, a, list(dict.fromkeys(warnings))
-
-
-def write_chunk(dest, kind, key, content):
-    payload = key.encode("latin-1") + b"\0" + content.encode("utf-8")
-    if len(payload) > 2**31:
-        raise ConversionError("generated metadata is too large")
-    dest.write(struct.pack(">I", len(payload)))
-    dest.write(kind)
-    dest.write(payload)
-    dest.write(struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind)) & 0xffffffff))
-
-
-def _copy_n(src, dst, total):
-    while total:
-        part = src.read(min(total, BUF))
-        if not part:
-            raise ConversionError("source PNG changed during conversion")
-        dst.write(part)
-        total -= len(part)
-
-
-def build_staged_png(path, destination, scan, workflow, api, overwrite):
-    # Insert before IDAT so PIL/ComfyUI finds PNG text metadata during initial open.
-    inserted = False
-    with open(path, "rb") as source, open(destination, "wb") as staged:
-        staged.write(source.read(8))
-        for position, full_len, kind, key in scan["chunks"]:
-            if kind == b"IDAT" and not inserted:
-                write_chunk(staged, b"tEXt", "workflow", json_text(workflow))
-                write_chunk(staged, b"tEXt", "prompt", json_text(api))
-                inserted = True
-            if overwrite and key in ("workflow", "prompt"):
-                continue
-            source.seek(position)
-            _copy_n(source, staged, full_len)
-        staged.flush()
-        os.fsync(staged.fileno())
-    if not inserted:
-        raise ConversionError("no PNG IDAT chunk")
 
 
 # Native Windows FILETIME handling is essential: os.utime alone may not preserve
@@ -1415,466 +635,23 @@ if os.name == "nt":
     def _native_times(path, times=None):
         handle = _create(str(path), 0x180 if times is not None else 0x80,
                          7, None, 3, 0, None)
-        if handle == ctypes.c_void_p(-1).value:
-            raise OSError(ctypes.get_last_error(), "CreateFileW failed for timestamps", str(path))
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            raise OSError(0, "CreateFileW failed for timestamps", str(path), ctypes.get_last_error())
         try:
             if times is None:
                 buf = [FILETIME() for _ in range(3)]
                 if not _get(handle, *(ctypes.byref(x) for x in buf)):
-                    raise OSError(ctypes.get_last_error(), "GetFileTime failed", str(path))
+                    raise OSError(0, "GetFileTime failed", str(path), ctypes.get_last_error())
                 return tuple((x.dwHighDateTime << 32) | x.dwLowDateTime for x in buf)
             buf = [FILETIME(t & 0xffffffff, t >> 32) for t in times]
             if not _set(handle, *(ctypes.byref(x) for x in buf)):
-                raise OSError(ctypes.get_last_error(), "SetFileTime failed", str(path))
+                raise OSError(0, "SetFileTime failed", str(path), ctypes.get_last_error())
         finally:
             _close(handle)
 
 
-def snapshot_times(path):
-    if os.name == "nt":
-        return _native_times(path)
-    s = os.stat(path)
-    return s.st_atime_ns, s.st_mtime_ns
-
-
-def restore_times(path, times):
-    if os.name == "nt":
-        _native_times(path, times)
-    else:
-        os.utime(path, ns=times)
-
-
-def assert_times(path, times):
-    got = snapshot_times(path)
-    if got != times:
-        raise ConversionError("original filesystem timestamps changed: before %r, after %r" % (times, got))
-
-
-def temp_name(path, purpose):
-    fd, temp = tempfile.mkstemp(prefix=".dt-" + purpose + "-",
-                                 suffix=".tmp", dir=str(path.parent))
-    os.close(fd)
-    return Path(temp)
-
-
-def copy_file(src, dst):
-    with open(src, "rb") as sf, open(dst, "wb") as df:
-        shutil.copyfileobj(sf, df, BUF)
-        df.flush()
-        os.fsync(df.fileno())
-
-
-def safe_unlink(path):
-    if path:
-        try:
-            Path(path).unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def identity(path):
-    s = path.stat()
-    return (s.st_dev, s.st_ino)
-
-
-def unique_backup(path):
-    for i in range(1, 1000000):
-        cand = path.with_name(path.stem + ".bak" + str(i) + path.suffix)
-        try:
-            with cand.open("xb"):
-                pass
-            return cand
-        except FileExistsError:
-            continue
-    raise ConversionError("too many existing backups")
-
-
-def _datetime_from_unix_ns(epoch_ns):
-    """Convert integer epoch nanoseconds to local time without float rounding."""
-    seconds, nanos = divmod(int(epoch_ns), 1_000_000_000)
-    try:
-        return datetime.fromtimestamp(seconds).replace(microsecond=nanos // 1000)
-    except (ValueError, OverflowError, OSError) as exc:
-        raise ConversionError("invalid filesystem creation timestamp") from exc
-
-
-def _linux_birth_ns(path):
-    """Read Linux birth time using statx, if available; never substitute mtime."""
-    if not sys.platform.startswith("linux"):
-        return None
-    class StatxTimestamp(ctypes.Structure):
-        _fields_ = [("sec", ctypes.c_int64), ("nsec", ctypes.c_uint32),
-                    ("reserved", ctypes.c_int32)]
-    class Statx(ctypes.Structure):
-        _fields_ = [
-            ("mask", ctypes.c_uint32), ("blksize", ctypes.c_uint32),
-            ("attributes", ctypes.c_uint64),
-            ("nlink", ctypes.c_uint32), ("uid", ctypes.c_uint32),
-            ("gid", ctypes.c_uint32), ("mode", ctypes.c_uint16),
-            ("spare0", ctypes.c_uint16), ("ino", ctypes.c_uint64),
-            ("size", ctypes.c_uint64), ("blocks", ctypes.c_uint64),
-            ("attributes_mask", ctypes.c_uint64),
-            ("atime", StatxTimestamp), ("btime", StatxTimestamp),
-            ("ctime", StatxTimestamp), ("mtime", StatxTimestamp),
-            ("rdev_major", ctypes.c_uint32), ("rdev_minor", ctypes.c_uint32),
-            ("dev_major", ctypes.c_uint32), ("dev_minor", ctypes.c_uint32),
-            ("mnt_id", ctypes.c_uint64), ("dio_mem_align", ctypes.c_uint32),
-            ("dio_offset_align", ctypes.c_uint32),
-            ("spare3", ctypes.c_uint64 * 12),
-        ]
-    try:
-        fn = ctypes.CDLL(None, use_errno=True).statx
-    except AttributeError:
-        return None
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-                   ctypes.c_uint, ctypes.POINTER(Statx)]
-    fn.restype = ctypes.c_int
-    out = Statx()
-    # AT_FDCWD=-100, AT_SYMLINK_NOFOLLOW=0x100, STATX_BTIME=0x800.
-    raw_path = os.fsencode(path)
-    if fn(-100, raw_path, 0x100, 0x800, ctypes.byref(out)) != 0:
-        return None
-    if not out.mask & 0x800:
-        return None
-    return out.btime.sec * 1_000_000_000 + out.btime.nsec
-
-
-def original_creation_datetime(path, saved_times):
-    """Return the filesystem creation/birth date with microsecond precision.
-
-    Windows uses the original native FILETIME snapshot (100-ns units).
-    macOS uses st_birthtime_ns or st_birthtime from the source file.
-    Linux uses statx birth time, if exposed by the filesystem.
-    Date Modified and POSIX change time are NEVER used as substitutes.
-    """
-    if os.name == "nt":
-        ticks = saved_times[0] - FILETIME_EPOCH
-        if ticks <= 0:
-            raise ConversionError("Date Created is unavailable or invalid")
-        # FILETIME ticks = 100 nanoseconds, preserving all microsecond digits.
-        return _datetime_from_unix_ns(ticks * 100), "creation"
-    st = path.stat()
-    birth_ns = getattr(st, "st_birthtime_ns", None)
-    if birth_ns is None:
-        birth = getattr(st, "st_birthtime", None)
-        if birth is not None:
-            birth_ns = int(round(birth * 1_000_000_000))
-    if birth_ns is None:
-        birth_ns = _linux_birth_ns(path)
-    if birth_ns is None or birth_ns <= 0:
-        raise ConversionError("Date Created is unavailable on this filesystem; refusing to use Date Modified")
-    return _datetime_from_unix_ns(birth_ns), "creation"
-
-
-def short_filename_plan(path, saved_times, reserved_targets=None):
-    """Plan DrawThings_YYYYMMDD_HHMMSS_ffffff[_N].png with no overwrites.
-
-    The original filename's sequence/seed and image fingerprint are ignored.
-    Already-shortened v1.00 filenames are never renumbered on later runs.
-    Other supported naming schemes are converted to this scheme.
-    """
-    if SHORT_NAME_RE.fullmatch(path.stem):
-        return path, "already named"
-    when, _ = original_creation_datetime(path, saved_times)
-    base = "DrawThings_" + when.strftime("%Y%m%d_%H%M%S_%f")
-    reserved_targets = reserved_targets if reserved_targets is not None else set()
-    for index in range(1_000_000):
-        name = base + ("_%d" % index if index else "") + ".png"
-        dest = path.with_name(name)
-        if str(dest).casefold() in reserved_targets:
-            continue
-        if dest == path or not dest.exists():
-            return dest, "creation"
-    raise ConversionError("too many short filename collisions")
-
-
-def rename_no_replace(source, destination):
-    """Preserve identity and never silently overwrite another file.
-
-    Windows os.rename refuses existing destinations. POSIX os.rename replaces
-    destinations, so use exclusive hard-link creation followed by unlink.
-    """
-    if source == destination:
-        return
-    if os.name == "nt":
-        os.rename(source, destination)  # Windows rejects occupied destinations.
-    else:
-        os.link(source, destination)    # Atomic, exclusive destination creation.
-        os.unlink(source)
-
-
-def existing_graph_classification(scan):
-    try:
-        for raw in scan["texts"].get("prompt", []):
-            return "FULL" if json.loads(raw) else "PARTIAL"
-    except (ValueError, TypeError):
-        pass
-    return "FULL"  # Existing graph is present, precise label not recorded.
-
-
-def convert(path, options, reserved_targets=None):
-    if path.is_symlink():
-        return "skip", "symlink skipped", []
-    if path.suffix.lower() != ".png":
-        return "skip", "not a PNG", []
-    before = snapshot_times(path)
-    try:
-        inode = identity(path)
-        scan = scan_png(path)
-        has_comfy = any(key in ("workflow", "prompt") for _, _, _, key in scan["chunks"])
-        if has_comfy and not options.overwrite and not options.short_filenames:
-            restore_times(path, before)
-            return "skip", "already has ComfyUI metadata (use --overwrite)", []
-        try:
-            info = drawthings_json(scan)
-        except ConversionError as exc:
-            if str(exc).startswith("no Draw Things JSON"):
-                restore_times(path, before)
-                return "skip", "NONE; no Draw Things generation metadata", []
-            raise
-        short_target = path
-        warnings = []
-        if options.short_filenames:
-            short_target, time_source = short_filename_plan(path, before, reserved_targets)
-        rename_only = bool(has_comfy and not options.overwrite)
-        if rename_only and short_target == path:
-            restore_times(path, before)
-            return "skip", "already converted; short filename unchanged", warnings
-        if rename_only:
-            classification = existing_graph_classification(scan)
-        else:
-            try:
-                wf, api, graph_warnings = build_workflow(
-                    info, scan["dims"], ckpt_to_safetensors=options.ckpt_to_safetensors)
-            except ConversionError as exc:
-                wf, api, graph_warnings = informational_workflow(
-                    info, scan["dims"], str(exc), ckpt_to_safetensors=options.ckpt_to_safetensors)
-            warnings.extend(graph_warnings)
-            classification = "FULL" if api else "PARTIAL"
-        action = "rename only" if rename_only else "convert"
-        if options.dry_run:
-            restore_times(path, before)
-            if options.short_filenames and reserved_targets is not None:
-                reserved_targets.add(str(short_target).casefold())
-            suffix = "; would rename to " + short_target.name if short_target != path else ""
-            return "dry-run", classification + "; would " + action + suffix, warnings
-    except Exception:
-        # Original access times are retained even on unsupported/invalid input.
-        restore_times(path, before)
-        raise
-    stage = None
-    rollback = None
-    persistent = None
-    wrote = False
-    renamed = False
-    current = path
-    try:
-        if not rename_only:
-            stage = temp_name(path, "stage")
-            build_staged_png(path, stage, scan, wf, api, options.overwrite)
-            test = scan_png(stage)
-            if test["idat_sha256"] != scan["idat_sha256"] or test["xmp"] != scan["xmp"]:
-                raise ConversionError("staged PNG changed image bytes or Draw Things XMP")
-            for key in ("workflow", "prompt"):
-                if len(test["texts"].get(key, [])) != 1:
-                    raise ConversionError("staged PNG missing unique " + key)
-            if json.loads(test["texts"]["workflow"][0]) != wf or json.loads(test["texts"]["prompt"][0]) != api:
-                raise ConversionError("staged ComfyUI metadata differs from generated graph")
-        if options.backup:
-            # With shortening, make backups using the SHORT basename. That
-            # avoids Windows filename-length errors on long original names.
-            persistent = unique_backup(short_target if short_target != path else path)
-            copy_file(path, persistent)
-            shutil.copystat(path, persistent)
-            rollback = persistent
-        elif not rename_only:
-            rollback = temp_name(path, "rollback")
-            copy_file(path, rollback)
-        if not rename_only:
-            # Retain original inode and native Windows creation timestamp.
-            with open(path, "r+b") as output, open(stage, "rb") as source:
-                wrote = True
-                output.seek(0)
-                shutil.copyfileobj(source, output, BUF)
-                output.truncate()
-                output.flush()
-                os.fsync(output.fileno())
-            if options.verify:
-                after = scan_png(path)
-                if (after["idat_sha256"] != scan["idat_sha256"] or
-                        after["xmp"] != scan["xmp"] or
-                        json.loads(after["texts"]["workflow"][0]) != wf or
-                        json.loads(after["texts"]["prompt"][0]) != api):
-                    raise ConversionError("on-disk post-write verification failed")
-        if short_target != path:
-            rename_no_replace(path, short_target)
-            current = short_target
-            renamed = True
-        if options.verify and rename_only:
-            after = scan_png(current)
-            if (after["idat_sha256"] != scan["idat_sha256"] or
-                    after["xmp"] != scan["xmp"] or
-                    after["texts"] != scan["texts"]):
-                raise ConversionError("rename-only verification failed")
-        restore_times(current, before)
-        assert_times(current, before)
-        if identity(current) != inode:
-            raise ConversionError("original file identity changed")
-        if options.short_filenames and reserved_targets is not None:
-            reserved_targets.add(str(short_target).casefold())
-        msg = classification + ("; renamed" if rename_only else "; converted")
-        if renamed:
-            msg += "; renamed to " + short_target.name
-        return "renamed" if rename_only else "converted", msg, warnings
-    except Exception as exc:
-        recovery = ""
-        if renamed:
-            try:
-                rename_no_replace(current, path)
-                current = path
-            except OSError as err:
-                recovery += "; RENAME ROLLBACK FAILED: " + str(err)
-        if wrote and rollback and Path(rollback).exists():
-            try:
-                with open(current, "r+b") as output, open(rollback, "rb") as source:
-                    shutil.copyfileobj(source, output, BUF)
-                    output.truncate()
-                    output.flush()
-                    os.fsync(output.fileno())
-            except OSError as err:
-                recovery += "; ROLLBACK FAILED: " + str(err)
-        try:
-            restore_times(current, before)
-        except OSError as err:
-            recovery += "; TIMESTAMP RESTORE FAILED: " + str(err)
-        if persistent is not None and not wrote and not renamed:
-            safe_unlink(persistent)
-        return "error", str(exc) + recovery, []
-    finally:
-        safe_unlink(stage)
-        if rollback and rollback != persistent:
-            safe_unlink(rollback)
-
-
-def eligible_paths(target, recursive):
-    if target.is_symlink():
-        raise ConversionError("symlink input is not processed")
-    if target.is_file():
-        if target.suffix.lower() != ".png":
-            raise ConversionError("input file must be .png")
-        return [target]
-    if not target.is_dir():
-        raise ConversionError("path not found: " + str(target))
-    iterator = target.rglob("*") if recursive else target.iterdir()
-    paths = [p for p in iterator if p.is_file() and not p.is_symlink() and
-             p.suffix.lower() == ".png" and not BAK_RE.search(p.name)]
-    return sorted(paths, key=lambda p: str(p).lower())
-
-
-def print_progress(done, total):
-    if not total:
-        return
-    width = 24
-    blocks = int(width * done / total)
-    bar = "#" * blocks + "-" * (width - blocks)
-    print("\r[%s] %d/%d" % (bar, done, total), end="\n" if done == total else "", flush=True)
-
-
-def main(argv=None):
-    p = argparse.ArgumentParser(description="Draw Things -> ComfyUI PNG metadata converter, version 1.00 (retains XMP, pixels and file dates).")
-    p.add_argument("path", nargs="?", default=".", help="PNG file or directory; default: current directory")
-    p.add_argument("--recursive", "-r", action="store_true", help="also search subdirectories")
-    p.add_argument("--backup", action="store_true", help="keep numbered .bak1.png, .bak2.png copies")
-    p.add_argument("--dry-run", action="store_true", help="analyze and report; never modify files")
-    p.add_argument("--overwrite", action="store_true", help="replace existing ComfyUI workflow/prompt; leave Draw Things XMP unchanged")
-    p.add_argument("--ckpt-to-safetensors", action="store_true",
-                   help="Normalize generated ComfyUI references and Notes by category: checkpoints/LoRAs -> .safetensors, recognized upscalers/face restorers -> .pth, conditioning models -> .safetensors/.pth; preserve original XMP")
-    p.add_argument("--short-filenames", action="store_true",
-                   help="optionally rename PNGs to DrawThings_YYYYMMDD_HHMMSS_ffffff.png using Date Created only; collisions get _1, _2, etc.; existing older-format names are updated without --overwrite")
-    p.add_argument("--verify", action="store_true", help="verify written PNG and metadata against originals")
-    p.add_argument("--report", metavar="CSV", help="write CSV report with per-file status and warnings")
-    p.add_argument("--verbose", "-v", action="store_true", help="list every processed/skipped PNG with warnings")
-    p.add_argument("--quiet", action="store_true", help="suppress ordinary console output")
-    p.add_argument("--no-progress", action="store_true", help="disable progress bar")
-    p.add_argument("--version", action="version", version="%(prog)s " + VERSION)
-    args = p.parse_args(argv)
-    if args.quiet and args.verbose:
-        p.error("--quiet and --verbose are mutually exclusive")
-    try:
-        target = Path(args.path).expanduser().absolute()
-        paths = eligible_paths(target, args.recursive)
-    except (ConversionError, OSError) as e:
-        p.error(str(e))
-    rows = []
-    counts = {"converted": 0, "renamed": 0, "dry-run": 0, "skip": 0, "error": 0}
-    # Reserve planned destinations so --dry-run shows the same automatic
-    # collision suffixes as a real batch run, without touching any files.
-    reserved_targets = set()
-    for i, file in enumerate(paths, 1):
-        try:
-            status, message, warnings = convert(file, args, reserved_targets)
-        except Exception as exc:
-            status, message, warnings = "error", str(exc), []
-        counts[status] += 1
-        classification = "NONE" if message.startswith("NONE;") else (
-            "FULL" if message.startswith("FULL;") else (
-            "PARTIAL" if message.startswith("PARTIAL;") else ""))
-        rows.append((str(file), status, classification, message, " | ".join(warnings)))
-        if not args.quiet and (args.verbose or status == "error"):
-            print("\n[%s] %s: %s" % (status.upper(), file.name, message))
-            if args.verbose:
-                for warn in warnings:
-                    print("  NOTE: " + warn)
-        if not args.quiet and not args.no_progress and not args.verbose:
-            print_progress(i, len(paths))
-    if args.report:
-        try:
-            report = Path(args.report).expanduser()
-            with report.open("w", encoding="utf-8-sig", newline="") as f:
-                out = csv.writer(f)
-                out.writerow(["file", "status", "classification", "message", "warnings"])
-                out.writerows(rows)
-        except OSError as e:
-            print("Cannot write CSV report: " + str(e), file=sys.stderr)
-            return 2
-    if not args.quiet:
-        print("Total %d PNGs: %d converted, %d renamed-only, %d dry-run, %d skipped, %d errors" %
-              (len(paths), counts["converted"], counts["renamed"], counts["dry-run"], counts["skip"], counts["error"]))
-        classified = {"FULL": 0, "PARTIAL": 0, "NONE": 0}
-        for _path, _status, label, _message, _warnings in rows:
-            if label in classified:
-                classified[label] += 1
-        print("Metadata: %d FULL, %d PARTIAL, %d NONE" %
-              (classified["FULL"], classified["PARTIAL"], classified["NONE"]))
-        if not paths:
-            print("No eligible PNGs found (non-PNG files and backups are ignored).")
-    return 1 if counts["error"] else 0
-
-
-
-
 
 # --- Draw Things SQLite project export engine ---
-# Includes image, workflow, and video export support.
-# Bundled with the locked Draw Things -> ComfyUI v1.00 conversion engine.
-
-import argparse as _ct_argparse
-import base64 as _ct_base64
-from datetime import datetime as _ct_datetime, timezone as _ct_timezone
-import os as _ct_os
-from pathlib import Path as _ct_Path
-import sqlite3 as _ct_sqlite3
-import struct as _ct_struct
-import sys as _ct_sys
-import ssl as _ct_ssl
-import xml.sax.saxutils as _ct_xml_escape
-import zlib as _ct_zlib
-import time as _ct_time
-import shutil as _ct_shutil
-import math as _ct_math
-import re as _ct_re
-
-CT_VERSION = 'v1.02'
 CT_MAX_DIMENSION = 32768
 CT_SAFE_TOTAL_PIXELS = 180_000_000
 
@@ -2036,6 +813,36 @@ _CT_TYPES = {
     'uint': ('I', 0), 'long': ('q', 0), 'ulong': ('Q', 0),
     'float': ('f', 0.0), 'double': ('d', 0.0),
 }
+_CT_STRUCT_CACHE = {typ: _ct_struct.Struct('<' + fmt) for typ, (fmt, _) in _CT_TYPES.items()}
+_CT_FMT_STRUCT_CACHE = {fmt: _ct_struct.Struct('<' + fmt) for fmt, _ in _CT_TYPES.values()}
+
+
+def _ct_compile_spec(spec):
+    compiled = {}
+    for name, (idx, typ, default_text) in spec.items():
+        if typ in _CT_TYPES:
+            packer = _CT_STRUCT_CACHE[typ]
+            _, default = _CT_TYPES[typ]
+            if default_text is not None:
+                if typ == 'bool':
+                    default = default_text == 'true'
+                elif typ in ('float', 'double'):
+                    default = float(default_text)
+                else:
+                    default = int(default_text)
+            compiled[name] = (idx, typ, packer, default)
+        else:
+            compiled[name] = (idx, typ, None, None)
+    return compiled
+
+
+_CT_HISTORY_COMPILED = _ct_compile_spec(_CT_HISTORY_SPEC)
+_CT_LORA_COMPILED = _ct_compile_spec(_CT_LORA_SPEC)
+_CT_CONTROL_COMPILED = _ct_compile_spec(_CT_CONTROL_SPEC)
+_CT_U32_STRUCT = _ct_struct.Struct('<I')
+_CT_I32_STRUCT = _ct_struct.Struct('<i')
+_CT_U16_STRUCT = _ct_struct.Struct('<H')
+_CT_II_STRUCT = _ct_struct.Struct('<ii')
 
 
 class CTError(Exception):
@@ -2045,72 +852,117 @@ class CTError(Exception):
 class CTFlatTable:
     """Strict read-only FlatBuffers table reader, including vectors of tables."""
     def __init__(self, buf, absolute=None):
+        if not isinstance(buf, (bytes, bytearray, memoryview)) or len(buf) < 4:
+            raise CTError('invalid FlatBuffers buffer')
         self.buf = buf
-        self.pos = _ct_struct.unpack_from('<I', buf, 0)[0] if absolute is None else absolute
-        if not (0 <= self.pos < len(buf) - 4):
+        self.pos = _CT_U32_STRUCT.unpack_from(buf, 0)[0] if absolute is None else absolute
+        if not (0 <= self.pos <= len(buf) - 4):
             raise CTError('invalid FlatBuffers table location')
-        self.vtable = self.pos - _ct_struct.unpack_from('<i', buf, self.pos)[0]
+        self.vtable = self.pos - _CT_I32_STRUCT.unpack_from(buf, self.pos)[0]
         if self.vtable < 0 or self.vtable + 4 > len(buf):
             raise CTError('invalid FlatBuffers vtable')
-        self.vlength = _ct_struct.unpack_from('<H', buf, self.vtable)[0]
-        if self.vtable + self.vlength > len(buf):
+        self.vlength = _CT_U16_STRUCT.unpack_from(buf, self.vtable)[0]
+        if self.vlength < 4 or self.vtable + self.vlength > len(buf):
             raise CTError('invalid FlatBuffers vtable size')
 
     def _offset(self, index):
         where = self.vtable + 4 + index * 2
         if where + 2 > self.vtable + self.vlength:
             return None
-        relative = _ct_struct.unpack_from('<H', self.buf, where)[0]
-        return self.pos + relative if relative else None
+        relative = _CT_U16_STRUCT.unpack_from(self.buf, where)[0]
+        if not relative:
+            return None
+        target = self.pos + relative
+        if target < 0 or target >= len(self.buf):
+            raise CTError('invalid FlatBuffers field offset')
+        return target
 
     def scalar(self, index, fmt, default=0):
         off = self._offset(index)
-        return default if off is None else _ct_struct.unpack_from('<' + fmt, self.buf, off)[0]
+        if off is None:
+            return default
+        packer = _CT_FMT_STRUCT_CACHE.get(fmt) or _ct_struct.Struct('<' + fmt)
+        if off + packer.size > len(self.buf):
+            raise CTError('truncated FlatBuffers scalar field')
+        return packer.unpack_from(self.buf, off)[0]
 
     def _indirect(self, index):
         at = self._offset(index)
-        return None if at is None else at + _ct_struct.unpack_from('<I', self.buf, at)[0]
+        if at is None:
+            return None
+        if at + 4 > len(self.buf):
+            raise CTError('truncated FlatBuffers offset')
+        target = at + _CT_U32_STRUCT.unpack_from(self.buf, at)[0]
+        if target < 0 or target + 4 > len(self.buf):
+            raise CTError('invalid FlatBuffers indirect offset')
+        return target
 
     def string(self, index):
         at = self._indirect(index)
         if at is None:
             return None
-        count = _ct_struct.unpack_from('<I', self.buf, at)[0]
+        count = _CT_U32_STRUCT.unpack_from(self.buf, at)[0]
         if count > len(self.buf) - at - 4:
             raise CTError('invalid FlatBuffers string length')
-        return self.buf[at+4:at+4+count].decode('utf-8')
+        try:
+            return bytes(self.buf[at + 4:at + 4 + count]).decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise CTError('invalid UTF-8 in FlatBuffers string') from exc
 
-    def vector(self, index):
+    def vector(self, index, elem_size=1):
         at = self._indirect(index)
         if at is None:
             return None
-        count = _ct_struct.unpack_from('<I', self.buf, at)[0]
-        if count > len(self.buf) - at - 4:
+        count = _CT_U32_STRUCT.unpack_from(self.buf, at)[0]
+        if count * elem_size > len(self.buf) - at - 4:
             raise CTError('invalid FlatBuffers vector length')
         return at + 4, count
 
-    def get(self, field_name, spec=_CT_HISTORY_SPEC):
-        idx, typ, default_text = spec[field_name]
+    def get(self, field_name, spec=_CT_HISTORY_COMPILED):
+        if spec is _CT_HISTORY_SPEC:
+            spec = _CT_HISTORY_COMPILED
+        elif spec is _CT_LORA_SPEC:
+            spec = _CT_LORA_COMPILED
+        elif spec is _CT_CONTROL_SPEC:
+            spec = _CT_CONTROL_COMPILED
+        idx, typ, packer, default = spec[field_name]
+        if packer is not None:
+            off = self._offset(idx)
+            if off is None:
+                return default
+            if off + packer.size > len(self.buf):
+                raise CTError('truncated FlatBuffers scalar field')
+            return packer.unpack_from(self.buf, off)[0]
         if typ == 'string':
             return self.string(idx)
         if typ == '[ubyte]':
-            v = self.vector(idx)
-            return None if v is None else self.buf[v[0]:v[0]+v[1]]
+            v = self.vector(idx, 1)
+            return None if v is None else self.buf[v[0]:v[0] + v[1]]
         if typ == '[string]':
-            v = self.vector(idx)
+            v = self.vector(idx, 4)
             if v is None:
                 return []
             at, n = v
+            if n > 10000:
+                raise CTError('unreasonably large string vector')
             out = []
+            buf_len = len(self.buf)
             for i in range(n):
-                pos = at+i*4
-                dest = pos + _ct_struct.unpack_from('<I', self.buf, pos)[0]
-                size = _ct_struct.unpack_from('<I', self.buf, dest)[0]
-                out.append(self.buf[dest+4:dest+4+size].decode('utf-8'))
+                pos = at + i * 4
+                dest = pos + _CT_U32_STRUCT.unpack_from(self.buf, pos)[0]
+                if dest + 4 > buf_len:
+                    raise CTError('invalid FlatBuffers string vector offset')
+                size = _CT_U32_STRUCT.unpack_from(self.buf, dest)[0]
+                if size > buf_len - dest - 4:
+                    raise CTError('invalid FlatBuffers string vector length')
+                try:
+                    out.append(bytes(self.buf[dest + 4:dest + 4 + size]).decode('utf-8'))
+                except UnicodeDecodeError as exc:
+                    raise CTError('invalid UTF-8 in FlatBuffers string vector') from exc
             return out
         if typ in ('[LoRA]', '[Control]'):
-            spec2 = _CT_LORA_SPEC if typ == '[LoRA]' else _CT_CONTROL_SPEC
-            v = self.vector(idx)
+            spec2 = _CT_LORA_COMPILED if typ == '[LoRA]' else _CT_CONTROL_COMPILED
+            v = self.vector(idx, 4)
             if v is None:
                 return []
             at, n = v
@@ -2118,22 +970,14 @@ class CTFlatTable:
                 raise CTError('unreasonably large nested vector')
             out = []
             for i in range(n):
-                pos = at + 4*i
-                node = CTFlatTable(self.buf, pos + _ct_struct.unpack_from('<I', self.buf, pos)[0])
+                pos = at + 4 * i
+                node = CTFlatTable(self.buf, pos + _CT_U32_STRUCT.unpack_from(self.buf, pos)[0])
                 out.append({name: node.get(name, spec2) for name in spec2})
             return out
-        fmt, default = _CT_TYPES[typ]
-        if default_text is not None:
-            if typ == 'bool':
-                default = default_text == 'true'
-            elif typ in ('float', 'double'):
-                default = float(default_text)
-            else:
-                default = int(default_text)
-        return self.scalar(idx, fmt, default)
+        raise CTError('unsupported FlatBuffers field type: ' + str(typ))
 
     def dump(self):
-        return {name: self.get(name) for name in _CT_HISTORY_SPEC}
+        return {name: self.get(name, _CT_HISTORY_COMPILED) for name in _CT_HISTORY_COMPILED}
 
 
 _CT_SAMPLERS = (
@@ -2286,31 +1130,37 @@ def _ct_history_metadata(h, prompt, negative, *, recovered_prompt=False):
     return result
 
 
-def _ct_text_first_edit(conn, lineage, logical):
+def _ct_text_first_edit(conn, lineage, logical, cache=None):
     """Recover a legacy first prompt only when the text-history first edit is
     unambiguous. No speculative replay of later text branches."""
     if logical != 1:
         return None
+    if cache is not None and lineage in cache:
+        return cache[lineage]
+    result = None
     row = conn.execute('SELECT p FROM texthistorynode WHERE __pk0=? ORDER BY __pk1 LIMIT 1', (lineage,)).fetchone()
-    if row is None:
-        return None
-    node = CTFlatTable(row[0]); vector = node.vector(5)
-    if vector is None or vector[1] == 0:
-        return None
-    at = vector[0]
-    first = CTFlatTable(row[0], at + _ct_struct.unpack_from('<I', row[0], at)[0])
-    if first.scalar(0, 'b') != 0:  # not positive text
-        return None
-    range_at = first._offset(1)
-    if range_at is None:
-        return None
-    start, length = _ct_struct.unpack_from('<ii', row[0], range_at)
-    if start != 0 or length != 0:  # not the initial insertion
-        return None
-    return first.string(2)
+    if row is not None and row[0] is not None:
+        try:
+            node = CTFlatTable(row[0])
+            vector = node.vector(5, 4)
+            if vector is not None and vector[1] > 0:
+                at = vector[0]
+                if at + 4 <= len(row[0]):
+                    first = CTFlatTable(row[0], at + _CT_U32_STRUCT.unpack_from(row[0], at)[0])
+                    if first.scalar(0, 'b') == 0:  # positive text
+                        range_at = first._offset(1)
+                        if range_at is not None and range_at + 8 <= len(row[0]):
+                            start, length = _CT_II_STRUCT.unpack_from(row[0], range_at)
+                            if start == 0 and length == 0:  # initial insertion
+                                result = first.string(2)
+        except (CTError, _ct_struct.error, TypeError, ValueError):
+            result = None
+    if cache is not None:
+        cache[lineage] = result
+    return result
 
 
-def _ct_missing_prompt_recovery(conn, record):
+def _ct_missing_prompt_recovery(conn, record, cache=None):
     if record['text_prompt'] is not None:
         # Native DT's PNG exporter strips spaces at the end of prompt strings.
         # Retain the exact history text separately in the raw FlatBuffer chunk.
@@ -2319,7 +1169,7 @@ def _ct_missing_prompt_recovery(conn, record):
     text_edits = record['text_edits']
     if text_lin < 0 or text_edits < 0:
         return '', False
-    text = _ct_text_first_edit(conn, text_lin, text_edits)
+    text = _ct_text_first_edit(conn, text_lin, text_edits, cache=cache)
     if text is not None:
         return text.rstrip(' '), True
     return '', False
@@ -2346,6 +1196,8 @@ def _ct_dt_from_epoch_us(us, utc=False):
 
 
 def _ct_png_chunk(file, kind, content):
+    if len(content) > 0x7fffffff:
+        raise CTError('PNG chunk exceeds 2 GiB specification limit')
     file.write(_ct_struct.pack('>I', len(content)))
     file.write(kind)
     file.write(content)
@@ -2359,6 +1211,11 @@ def _ct_png_itxt(keyword, value):
 
 def _ct_xmp(metadata):
     payload = json.dumps(metadata, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    # XML 1.0 forbids U+FFFE and U+FFFF; escape them as JSON unicode escapes.
+    if '\ufffe' in payload:
+        payload = payload.replace('\ufffe', '\\ufffe')
+    if '\uffff' in payload:
+        payload = payload.replace('\uffff', '\\uffff')
     # EXIF UserComment structure compatible with v1.00 source-XMP parser.
     # This is reconstructed database metadata, NOT Draw Things original XMP.
     return ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
@@ -2369,85 +1226,153 @@ def _ct_xmp(metadata):
             '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>')
 
 
-def _ct_filter_scanline(current, previous, bpp, mode, np):
-    """Encode one PNG scanline; PNG predictors operate on BYTES, not uint16s.
+_CT_ABS_INT8_LUT = None
 
-    Adaptive mode minimizes the PNG-standard sum of signed filtered byte
-    magnitudes. The original unfiltered bytes are used as the next prior row.
-    The filter byte and filtered data are fully reversible by any PNG decoder.
-    """
+
+def _ct_abs_int8_lut(np):
+    global _CT_ABS_INT8_LUT
+    if _CT_ABS_INT8_LUT is None:
+        _CT_ABS_INT8_LUT = np.array([min(i, 256 - i) for i in range(256)], dtype=np.uint8)
+    return _CT_ABS_INT8_LUT
+
+
+def _ct_filter_scanline(current, previous, bpp, mode, np):
+    """Encode one PNG scanline; PNG predictors operate on BYTES, not uint16s."""
     if mode not in ('adaptive', 'none'):
         raise CTError('unsupported PNG scanline filter: ' + str(mode))
-    raw = np.frombuffer(current, dtype=np.uint8)
     if mode == 'none':
         return b'\x00' + current
-    up = np.frombuffer(previous, dtype=np.uint8) if previous is not None else np.zeros_like(raw)
-    if len(up) != len(raw):
+    raw = np.frombuffer(current, dtype=np.uint8).reshape(1, -1)
+    prev = (np.frombuffer(previous, dtype=np.uint8).reshape(1, -1)
+            if previous is not None else None)
+    if prev is not None and prev.shape[1] != raw.shape[1]:
         raise CTError('inconsistent PNG scanline width')
+    return _ct_filter_band(raw, prev, bpp, 'adaptive', np).tobytes()
+
+
+def _ct_filter_band(raw, prev_row, bpp, mode, np):
+    """Vectorized 2D PNG scanline filter over a (B, row_bytes) uint8 array.
+
+    Produces filter types 0..4 byte-identically to row-by-row adaptive scoring
+    while eliminating per-row Python/NumPy dispatch overhead.
+    """
+    rows, row_bytes = raw.shape
+    out = np.empty((rows, row_bytes + 1), dtype=np.uint8)
+    if mode == 'none':
+        out[:, 0] = 0
+        out[:, 1:] = raw
+        return out
+    lut = _ct_abs_int8_lut(np)
+    # Build unfiltered Up reference array.
+    if prev_row is None:
+        up = np.zeros_like(raw)
+        if rows > 1:
+            up[1:] = raw[:-1]
+    else:
+        up = np.empty_like(raw)
+        up[0] = prev_row
+        if rows > 1:
+            up[1:] = raw[:-1]
+    # Left and upper-left references shifted by bpp bytes.
     left = np.zeros_like(raw)
-    left[bpp:] = raw[:-bpp]
+    left[:, bpp:] = raw[:, :-bpp]
     upper_left = np.zeros_like(raw)
-    upper_left[bpp:] = up[:-bpp]
+    upper_left[:, bpp:] = up[:, :-bpp]
 
-    best_filter = 0
-    best_data = raw
-    def consider(kind, delta):
-        nonlocal best_filter, best_data, best_score
-        # PNG recommends minimizing the sum of abs(signed residual bytes).
-        score = int(np.abs(delta.view(np.int8).astype(np.int16)).sum(dtype=np.int64))
-        if score < best_score:
-            best_score = score
-            best_filter = kind
-            best_data = delta
+    # Score filter 0 (None).
+    best_data = raw.copy()
+    best_filter = np.zeros(rows, dtype=np.uint8)
+    best_score = lut[raw].sum(axis=1, dtype=np.int64)
 
-    best_score = int(np.abs(raw.view(np.int8).astype(np.int16)).sum(dtype=np.int64))
-    consider(1, raw - left)  # Sub
-    consider(2, raw - up)    # Up
-    avg_predictor = ((left.astype(np.uint16) + up.astype(np.uint16)) >> 1).astype(np.uint8)
-    consider(3, raw - avg_predictor)  # Average; PNG mandates floor division
+    # Filter 1 (Sub).
+    cand = (raw - left)
+    score = lut[cand].sum(axis=1, dtype=np.int64)
+    better = score < best_score
+    if better.any():
+        best_score[better] = score[better]
+        best_filter[better] = 1
+        best_data[better] = cand[better]
 
-    # Paeth: nearest of left, up and upper-left, ties prefer left then up.
+    # Filter 2 (Up).
+    cand = (raw - up)
+    score = lut[cand].sum(axis=1, dtype=np.int64)
+    better = score < best_score
+    if better.any():
+        best_score[better] = score[better]
+        best_filter[better] = 2
+        best_data[better] = cand[better]
+
+    # Filter 3 (Average; PNG mandates floor division).
+    avg_pred = ((left.astype(np.uint16) + up.astype(np.uint16)) >> 1).astype(np.uint8)
+    cand = (raw - avg_pred)
+    score = lut[cand].sum(axis=1, dtype=np.int64)
+    better = score < best_score
+    if better.any():
+        best_score[better] = score[better]
+        best_filter[better] = 3
+        best_data[better] = cand[better]
+
+    # Filter 4 (Paeth: nearest of left, up, upper-left; ties prefer left then up).
     a = left.astype(np.int16)
     b = up.astype(np.int16)
     c = upper_left.astype(np.int16)
-    predictor = a + b - c
-    da = np.abs(predictor - a)
-    db = np.abs(predictor - b)
-    dc = np.abs(predictor - c)
+    p = a + b - c
+    da = np.abs(p - a)
+    db = np.abs(p - b)
+    dc = np.abs(p - c)
     paeth = np.where((da <= db) & (da <= dc), a,
                      np.where(db <= dc, b, c)).astype(np.uint8)
-    consider(4, raw - paeth)
-    return bytes((best_filter,)) + best_data.tobytes()
+    cand = (raw - paeth)
+    score = lut[cand].sum(axis=1, dtype=np.int64)
+    better = score < best_score
+    if better.any():
+        best_filter[better] = 4
+        best_data[better] = cand[better]
+
+    out[:, 0] = best_filter
+    out[:, 1:] = best_data
+    return out
 
 
 def _ct_write_rgb_png(path, pixels, json_metadata, workflow, api,
                       original_fb, history_info, bit_depth=16,
                       png_filter="adaptive", compression_level=9, output_fd=None,
-                      clip_info=None):
+                      clip_info=None, *, sync_file=True, assume_finite=False):
     """Write lossless 8- or 16-bit RGB PNG from decoded FPZIP floats.
 
-    Source tensor RGB values are normalized to [-1, 1]. 8-bit and 16-bit
-    encoding both round to the closest output value; they never downconvert
-    a previously exported image, and neither path resamples image geometry.
+    Source tensor RGB values are normalized to [-1, 1]. Uses banded 2D NumPy
+    quantization and filtering with zero-copy IDAT output. Ownership of
+    output_fd always transfers to this function (closed on every exit path).
     """
-    import numpy as np
-    if bit_depth not in (8, 16):
-        raise CTError('unsupported PNG bit depth: ' + str(bit_depth))
-    if png_filter not in ('adaptive', 'none'):
-        raise CTError('unsupported PNG filter: ' + str(png_filter))
-    if not isinstance(compression_level, int) or not 0 <= compression_level <= 9:
-        raise CTError('PNG compression level must be 0 through 9')
-    rgb = np.asarray(pixels, dtype=np.float32)
-    if rgb.ndim != 3 or rgb.shape[2] != 3:
-        raise CTError('expected an H x W x 3 tensor')
-    height, width, _ = rgb.shape
-    if not (0 < height <= CT_MAX_DIMENSION and 0 < width <= CT_MAX_DIMENSION):
-        raise CTError('unreasonable image dimensions')
-    if width*height > CT_SAFE_TOTAL_PIXELS:
-        raise CTError('image too large for safe export')
-    # A file writer may use an exclusively reserved staging descriptor. Ownership of
-    # that descriptor transfers to fdopen, which closes it on every path.
-    with (_ct_os.fdopen(output_fd, 'wb') if output_fd is not None else open(path, 'xb')) as out:
+    np = _ct_np()
+    try:
+        if bit_depth not in (8, 16):
+            raise CTError('unsupported PNG bit depth: ' + str(bit_depth))
+        if png_filter not in ('adaptive', 'none'):
+            raise CTError('unsupported PNG filter: ' + str(png_filter))
+        if isinstance(compression_level, bool) or not isinstance(compression_level, int) or not 0 <= compression_level <= 9:
+            raise CTError('PNG compression level must be 0 through 9')
+        rgb = np.asarray(pixels, dtype=np.float32)
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise CTError('expected an H x W x 3 tensor')
+        height, width, _ = rgb.shape
+        if not (0 < height <= CT_MAX_DIMENSION and 0 < width <= CT_MAX_DIMENSION):
+            raise CTError('unreasonable image dimensions')
+        if width * height > CT_SAFE_TOTAL_PIXELS:
+            raise CTError('image too large for safe export')
+        if not assume_finite and not np.isfinite(rgb).all():
+            raise CTError('decoded image contains non-finite pixel values')
+        # Transfer output_fd ownership unconditionally into fdopen.
+        opener = _ct_os.fdopen(output_fd, 'wb') if output_fd is not None else open(path, 'xb')
+        output_fd = None
+    except BaseException:
+        if output_fd is not None:
+            try:
+                _ct_os.close(output_fd)
+            except OSError:
+                pass
+        raise
+    with opener as out:
         out.write(PNG_SIG)
         _ct_png_chunk(out, b'IHDR', _ct_struct.pack('>IIBBBBB', width, height, bit_depth, 2, 0, 0, 0))
         xmp = _ct_xmp(json_metadata)
@@ -2459,37 +1384,52 @@ def _ct_write_rgb_png(path, pixels, json_metadata, workflow, api,
         if clip_info is not None:
             _ct_png_chunk(out, b'iTXt', _ct_png_itxt('ComfyThings:clip_flatbuffers_b64',
                           _ct_base64.b64encode(clip_info['raw']).decode('ascii')))
-        compressor = _ct_zlib.compressobj(level=compression_level)
+        strategy = _ct_zlib.Z_FILTERED if png_filter == 'adaptive' else _ct_zlib.Z_DEFAULT_STRATEGY
+        compressor = _ct_zlib.compressobj(level=compression_level, method=_ct_zlib.DEFLATED,
+                                          wbits=_ct_zlib.MAX_WBITS, memLevel=9, strategy=strategy)
         pending = bytearray()
-        previous = None
+        prev_row = None
         bpp = (bit_depth // 8) * 3
+        band_rows = 32 if bit_depth == 16 else 64
+        max_val = 255.0 if bit_depth == 8 else 65535.0
+        target_dtype = np.uint8 if bit_depth == 8 else np.dtype('>u2')
+
         def push(data):
+            if not data:
+                return
             pending.extend(data)
-            while len(pending) >= 1024*1024:
-                _ct_png_chunk(out, b'IDAT', bytes(pending[:1024*1024]))
-                del pending[:1024*1024]
-        for row in rgb:
-            # Use floating-point intermediate so quantization is not biased by
-            # the FP32 multiply and handles 8-bit and 16-bit symmetrically.
-            scaled = (np.clip(row, -1, 1).astype(np.float64)*0.5 + 0.5)
-            if bit_depth == 8:
-                packed = np.rint(scaled*255.0).astype(np.uint8, copy=False)
-            else:
-                packed = np.rint(scaled*65535.0).astype('>u2', copy=False)
-            raw = packed.tobytes()
-            encoded_row = _ct_filter_scanline(raw, previous, bpp, png_filter, np)
-            push(compressor.compress(encoded_row))
-            previous = raw
+            if len(pending) >= 1024 * 1024:
+                view = memoryview(pending)
+                offset = 0
+                limit = len(pending)
+                while limit - offset >= 1024 * 1024:
+                    _ct_png_chunk(out, b'IDAT', view[offset:offset + 1024 * 1024])
+                    offset += 1024 * 1024
+                view.release()
+                if offset:
+                    del pending[:offset]
+
+        for y0 in range(0, height, band_rows):
+            band = rgb[y0:min(y0 + band_rows, height)]
+            # Preserve float64 intermediate so quantization is bit-exact and unbiased.
+            scaled = (np.clip(band, -1.0, 1.0).astype(np.float64) * 0.5 + 0.5)
+            packed = np.rint(scaled * max_val).astype(target_dtype, copy=False)
+            raw = np.ascontiguousarray(packed).view(np.uint8).reshape(band.shape[0], width * bpp)
+            encoded_band = _ct_filter_band(raw, prev_row, bpp, png_filter, np)
+            push(compressor.compress(memoryview(encoded_band)))
+            prev_row = raw[-1].copy()
         push(compressor.flush())
         if pending:
-            _ct_png_chunk(out, b'IDAT', bytes(pending))
+            _ct_png_chunk(out, b'IDAT', memoryview(pending))
         _ct_png_chunk(out, b'IEND', b'')
         out.flush()
-        _ct_os.fsync(out.fileno())
+        if sync_file:
+            _ct_os.fsync(out.fileno())
 
 
 def _ct_provenance_in_file(path):
     """Read early provenance, even when later PNG data is truncated (recovery path)."""
+    prefix = b'ComfyThings:provenance\x00'
     try:
         with path.open('rb') as file:
             if file.read(8) != PNG_SIG:
@@ -2499,34 +1439,58 @@ def _ct_provenance_in_file(path):
                 if len(header) != 8:
                     return None
                 count, kind = _ct_struct.unpack('>I4s', header)
-                if kind in (b'IDAT', b'IEND') or count > 16*1024*1024:
+                if kind in (b'IDAT', b'IEND') or count > 16 * 1024 * 1024:
                     return None
-                payload = file.read(count)
+                if kind != b'iTXt' or count < len(prefix):
+                    file.seek(count + 4, 1)
+                    continue
+                head = file.read(len(prefix))
+                if len(head) != len(prefix):
+                    return None
+                if head != prefix:
+                    file.seek(count - len(prefix) + 4, 1)
+                    continue
+                rest = file.read(count - len(prefix))
                 crc = file.read(4)
-                if len(payload) != count or len(crc) != 4:
+                if len(rest) != count - len(prefix) or len(crc) != 4:
                     return None
-                if kind == b'iTXt' and payload.startswith(b'ComfyThings:provenance\x00'):
-                    keyword, value = _text_value(kind, payload)
-                    if keyword == 'ComfyThings:provenance' and value:
-                        parsed = json.loads(value)
-                        return parsed if isinstance(parsed, dict) else None
+                payload = head + rest
+                if _ct_struct.unpack('>I', crc)[0] != _ct_zlib.crc32(payload, _ct_zlib.crc32(kind)) & 0xffffffff:
+                    return None
+                keyword, value = _text_value(kind, payload)
+                if keyword == 'ComfyThings:provenance' and value:
+                    parsed = json.loads(value)
+                    return parsed if isinstance(parsed, dict) else None
     except (OSError, ValueError, _ct_struct.error, ConversionError):
         pass
     return None
 
 
-def _ct_choose_path(dest, stem, record_key, claimed):
+def _ct_record_key_matches(meta, record_key):
+    if not isinstance(meta, dict) or not record_key:
+        return False
+    return all(k in meta and type(meta[k]) is type(v) and meta[k] == v for k, v in record_key.items())
+
+
+def _ct_choose_path(dest, stem, record_key, claimed, foreign_cache=None):
     """Find this record's original filename, never commandeering unknown files."""
     for idx in range(1_000_000):
         name = stem + ('' if idx == 0 else '_' + str(idx)) + '.png'
         candidate = dest / name
         if candidate in claimed:
             continue
+        if candidate.is_symlink():
+            continue
         if not candidate.exists():
             claimed.add(candidate)
             return candidate, False
-        meta = _ct_provenance_in_file(candidate)
-        if meta is not None and all(meta.get(k) == v for k, v in record_key.items()):
+        if foreign_cache is not None and candidate in foreign_cache:
+            meta = foreign_cache[candidate]
+        else:
+            meta = _ct_provenance_in_file(candidate)
+            if foreign_cache is not None:
+                foreign_cache[candidate] = meta
+        if _ct_record_key_matches(meta, record_key):
             claimed.add(candidate)
             return candidate, True
     raise CTError('excessive filename collisions for ' + stem)
@@ -2544,16 +1508,30 @@ def _ct_verify_idat_stream(path, width, height, bit_depth):
     rows = 0
     inflater = _ct_zlib.decompressobj()
     ended = False
+    seen_idat = False
+    idat_closed = False
+    inflate_window = max(256 * 1024, stride * 64)
 
     def consume(decoded):
         nonlocal remaining_row, rows
         offset = 0
-        while offset < len(decoded):
+        dlen = len(decoded)
+        while offset < dlen:
             if rows >= height:
                 raise CTError('PNG decompressed pixel stream exceeds expected dimensions')
-            if remaining_row == stride and decoded[offset] > 4:
-                raise CTError('invalid PNG scanline filter type')
-            take = min(remaining_row, len(decoded) - offset)
+            if remaining_row == stride:
+                full_rows = (dlen - offset) // stride
+                if full_rows > 1:
+                    if rows + full_rows > height:
+                        raise CTError('PNG decompressed pixel stream exceeds expected dimensions')
+                    if max(decoded[offset:offset + full_rows * stride:stride]) > 4:
+                        raise CTError('invalid PNG scanline filter type')
+                    rows += full_rows
+                    offset += full_rows * stride
+                    continue
+                if decoded[offset] > 4:
+                    raise CTError('invalid PNG scanline filter type')
+            take = min(remaining_row, dlen - offset)
             remaining_row -= take
             offset += take
             if remaining_row == 0:
@@ -2569,15 +1547,21 @@ def _ct_verify_idat_stream(path, width, height, bit_depth):
                 raise CTError('PNG chunk missing or truncated')
             count, kind = _ct_struct.unpack('>I4s', head)
             if kind == b'IDAT':
+                if idat_closed:
+                    raise CTError('non-consecutive PNG IDAT chunks')
+                seen_idat = True
                 while count:
-                    part = stream.read(min(count, 65536))
+                    part = stream.read(min(count, 256 * 1024))
                     if not part:
                         raise CTError('truncated PNG IDAT')
                     count -= len(part)
                     if ended:
                         raise CTError('trailing data after PNG zlib stream')
                     while part:
-                        decoded = inflater.decompress(part, stride * 4)
+                        try:
+                            decoded = inflater.decompress(part, inflate_window)
+                        except _ct_zlib.error as exc:
+                            raise CTError('corrupt PNG zlib stream: ' + str(exc)) from exc
                         consume(decoded)
                         part = inflater.unconsumed_tail
                         if inflater.eof:
@@ -2586,6 +1570,8 @@ def _ct_verify_idat_stream(path, width, height, bit_depth):
                             ended = True
                             break
             else:
+                if seen_idat:
+                    idat_closed = True
                 stream.seek(count, 1)
             if len(stream.read(4)) != 4:
                 raise CTError('truncated PNG CRC')
@@ -2596,30 +1582,37 @@ def _ct_verify_idat_stream(path, width, height, bit_depth):
 
 
 def _ct_validate_export(path, expected, dims, depth, metadata, workflow, api,
-                        *, deep_pixels=True, clip_info=None):
+                        *, deep_pixels=True, clip_info=None, history_blob=None,
+                        scan=None):
     """Validate published/staged output before treating it as complete."""
-    scan = scan_png(path)  # all PNG chunk CRCs, final IEND, dimensions
+    if scan is None:
+        scan = scan_png(path)  # all PNG chunk CRCs, final IEND, dimensions
     if scan['dims'] != dims:
         raise CTError('saved PNG dimensions mismatch')
-    with path.open('rb') as file:
-        file.seek(24)
-        actual = tuple(file.read(2))
-    if actual != (depth, 2):
-        raise CTError(f'PNG is not {depth}-bit RGB')
-    prov = (scan['texts'].get('ComfyThings:provenance') or [])
+    ihdr = scan.get('ihdr')
+    if ihdr is None:
+        with path.open('rb') as file:
+            file.seek(24)
+            ihdr = tuple(file.read(5))
+    if ihdr != (depth, 2, 0, 0, 0):
+        raise CTError(f'PNG is not non-interlaced {depth}-bit RGB')
+    prov = scan['texts'].get('ComfyThings:provenance') or []
     if len(prov) != 1:
         raise CTError('missing or repeated ComfyThings provenance')
     stored = json.loads(prov[0])
-    if not isinstance(stored, dict) or any(stored.get(k) != v for k, v in expected.items()):
+    if not isinstance(stored, dict) or stored != expected:
         raise CTError('ComfyThings provenance differs from this export request')
-    if drawthings_json(scan) != metadata:
+    if len(scan['xmp']) != 1 or drawthings_json(scan) != metadata:
         raise CTError('reconstructed Draw Things metadata mismatch')
     if len(scan['texts'].get('workflow', [])) != 1 or len(scan['texts'].get('prompt', [])) != 1:
         raise CTError('missing or repeated ComfyUI workflow/prompt')
     if json.loads(scan['texts']['workflow'][0]) != workflow or json.loads(scan['texts']['prompt'][0]) != api:
         raise CTError('ComfyUI workflow/prompt mismatch')
-    if not scan['texts'].get('ComfyThings:history_flatbuffers_b64'):
-        raise CTError('missing source history record')
+    raw_hist = scan['texts'].get('ComfyThings:history_flatbuffers_b64') or []
+    if len(raw_hist) != 1:
+        raise CTError('missing or repeated source history record')
+    if history_blob is not None and raw_hist[0] != _ct_base64.b64encode(history_blob).decode('ascii'):
+        raise CTError('source history record mismatch')
     if clip_info is not None:
         raw = scan['texts'].get('ComfyThings:clip_flatbuffers_b64') or []
         if len(raw) != 1 or raw[0] != _ct_base64.b64encode(clip_info['raw']).decode('ascii'):
@@ -2629,27 +1622,26 @@ def _ct_validate_export(path, expected, dims, depth, metadata, workflow, api,
     return scan
 
 
-
 def _ct_is_workflow_metadata_refresh(path, previous, expected, dims, depth,
-                                     metadata, clip_info, history_blob):
-    """Distinguish an intact, out-of-date CT workflow from a damaged PNG.
-
-    Only labels a replacement as a metadata update if the original image's
-    source record, full pixel stream, and original workflow all verify.
-    Anything unverifiable remains a conservative validation failure.
-    """
+                                     metadata, clip_info, history_blob, scan=None):
+    """Distinguish an intact, out-of-date CT workflow from a damaged PNG."""
     try:
         if (not isinstance(previous, dict) or previous == expected or
-                previous.get('workflow_fingerprint') == expected.get('workflow_fingerprint')):
+                (previous.get('workflow_fingerprint') == expected.get('workflow_fingerprint') and
+                 previous.get('workflow_policy') == expected.get('workflow_policy'))):
             return False
-        scan = scan_png(path)  # checks PNG CRC, dimensions and IEND
+        if scan is None:
+            scan = scan_png(path)  # checks PNG CRC, dimensions and IEND
         if scan['dims'] != dims:
             return False
-        with path.open('rb') as stream:
-            stream.seek(24)
-            if tuple(stream.read(2)) != (depth, 2):
-                return False
-        if drawthings_json(scan) != metadata:
+        ihdr = scan.get('ihdr')
+        if ihdr is None:
+            with path.open('rb') as stream:
+                stream.seek(24)
+                ihdr = tuple(stream.read(5))
+        if ihdr != (depth, 2, 0, 0, 0):
+            return False
+        if len(scan['xmp']) != 1 or drawthings_json(scan) != metadata:
             return False
         prov = scan['texts'].get('ComfyThings:provenance') or []
         if len(prov) != 1 or json.loads(prov[0]) != previous:
@@ -2672,11 +1664,9 @@ def _ct_is_workflow_metadata_refresh(path, previous, expected, dims, depth,
                                       json_text(old_api)).encode('utf-8')).hexdigest()
         if fingerprint != previous.get('workflow_fingerprint'):
             return False
-        # The PNG header, source lineage, workflow and image pixels must all
-        # be intact before the reason can be described as metadata-only.
         _ct_verify_idat_stream(path, *dims, depth)
         return True
-    except (Exception):
+    except (OSError, ValueError, TypeError, KeyError, IndexError, CTError, ConversionError, _ct_zlib.error):
         return False
 
 
@@ -2685,9 +1675,6 @@ def _ct_check_settings(old, new):
             'png_filter', 'png_compression_level')
     differences = [f'{key}: existing={old.get(key)!r}, requested={new.get(key)!r}'
                    for key in keys if old.get(key) != new.get(key)]
-    # Prevent one workflow layout from being silently mistaken for a different
-    # architecture-aware graph. Re-export into a new directory
-    # instead of describing a legitimate workflow upgrade as corrupted PNG.
     upgrading_video_graph = (old.get('clip_id') == new.get('clip_id') and
         old.get('frame_index') == 0 and new.get('frame_index') == 0 and
         old.get('content_type') in ('video_frame', 'video_workflow') and
@@ -2705,148 +1692,224 @@ def _ct_check_settings(old, new):
                       '). Resume with the original settings or use another output directory.')
 
 
+_CT_CIVITAI_DERIVED_KEYS = frozenset({
+    'workflow_fingerprint', 'workflow_status', 'workflow_family',
+    'model_identification', 'model_family_source', 'model_family_label',
+    'video_workflow_status',
+})
+
 
 def _ct_resume_previous_civitai_export(candidate, previous, requested, dims,
-                                      bit_depth, metadata, clip_info=None):
-    """Reuse *only* a fully verified existing PNG when live Civitai identification
-    is unavailable. Never replace an earlier confirmed family with a generic
-    fallback merely because a later network request failed.
-
-    This does not cache external metadata in a sidecar or accept changed graphs:
-    the earlier workflow is verified against its stored hash, the unchanged
-    export settings and source metadata, and the complete PNG/pixel stream.
-    """
+                                      bit_depth, metadata, clip_info=None,
+                                      history_blob=None):
+    """Reuse a fully verified existing PNG when live Civitai identification
+    is unavailable and all non-Civitai provenance fields match."""
     if (previous.get('model_identification') != 'confirmed' or
             previous.get('model_family_source') != 'Civitai' or
             not previous.get('workflow_fingerprint')):
         return False
     try:
-        identical_settings=dict(requested)
-        identical_settings['workflow_fingerprint']=previous['workflow_fingerprint']
-        _ct_check_settings(previous,identical_settings)
-        scan=scan_png(candidate)
-        texts=scan.get('texts') or {}
-        workflow_texts=texts.get('workflow') or []
-        api_texts=texts.get('prompt') or []
-        if len(workflow_texts)!=1 or len(api_texts)!=1:
+        for key in set(requested) | set(previous):
+            if key in _CT_CIVITAI_DERIVED_KEYS:
+                continue
+            if previous.get(key) != requested.get(key):
+                return False
+        identical_settings = dict(requested)
+        identical_settings['workflow_fingerprint'] = previous['workflow_fingerprint']
+        _ct_check_settings(previous, identical_settings)
+        scan = scan_png(candidate)
+        texts = scan.get('texts') or {}
+        workflow_texts = texts.get('workflow') or []
+        api_texts = texts.get('prompt') or []
+        if len(workflow_texts) != 1 or len(api_texts) != 1:
             return False
-        workflow=json.loads(workflow_texts[0])
-        api=json.loads(api_texts[0])
-        expected_hash=hashlib.sha256((json_text(workflow)+'\0'+json_text(api)).encode('utf-8')).hexdigest()
-        if expected_hash!=previous['workflow_fingerprint']:
+        workflow = json.loads(workflow_texts[0])
+        api = json.loads(api_texts[0])
+        expected_hash = hashlib.sha256((json_text(workflow) + '\0' + json_text(api)).encode('utf-8')).hexdigest()
+        if expected_hash != previous['workflow_fingerprint']:
             return False
-        validate_graph(workflow,api)
-        _ct_validate_export(candidate,previous,dims,bit_depth,metadata,
-                            workflow,api,deep_pixels=True,clip_info=clip_info)
+        validate_graph(workflow, api)
+        _ct_validate_export(candidate, previous, dims, bit_depth, metadata,
+                            workflow, api, deep_pixels=True, clip_info=clip_info,
+                            history_blob=history_blob, scan=scan)
         return True
-    except (OSError,ValueError,TypeError,KeyError,IndexError,CTError,ConversionError):
+    except (OSError, ValueError, TypeError, KeyError, IndexError, CTError, ConversionError, _ct_zlib.error):
         return False
 
 
 def _ct_output_lock(dest):
-    """Hold a nonblocking output lock during export and remove it afterward."""
-    from contextlib import contextmanager
-
-    @contextmanager
+    """Hold a nonblocking output lock during export without unlink races."""
+    @_ct_contextmanager
     def locked():
         path = dest / '.comfythings.lock'
-        acquired = False
+        flags = _ct_os.O_CREAT | _ct_os.O_RDWR | getattr(_ct_os, 'O_NOFOLLOW', 0)
         try:
-            with path.open('a+b') as lock:
+            raw_fd = _ct_os.open(str(path), flags, 0o600)
+        except OSError as exc:
+            raise CTError('cannot open output lock file %s: %s' % (path, exc)) from exc
+        with _ct_os.fdopen(raw_fd, 'r+b') as lock:
+            try:
+                if _ct_os.name == 'nt':
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, BlockingIOError) as exc:
+                raise CTError('another ComfyThings export is using this output directory: ' + str(dest)) from exc
+            try:
+                yield
+            finally:
                 try:
-                    if _ct_os.name == 'nt':
-                        import msvcrt
-                        lock.seek(0)
-                        if lock.read(1) == b'':
-                            lock.seek(0)
-                            lock.write(b'\x00')
-                            lock.flush()
-                        lock.seek(0)
-                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except (OSError, BlockingIOError) as exc:
-                    raise CTError('another ComfyThings export is using this output directory: ' + str(dest)) from exc
-                acquired = True
-                try:
-                    yield
-                finally:
                     if _ct_os.name == 'nt':
                         lock.seek(0)
                         msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
                     else:
                         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        finally:
-            # On Windows the handle must be closed before unlinking.
-            # Do not remove a lock owned by another process.
-            if acquired:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as exc:
-                    print('    WARNING: could not remove lock file %s: %s'
-                          % (path, exc), file=_ct_sys.stderr)
+                except OSError:
+                    pass
     return locked()
 
 
 def _ct_cleanup_abandoned_staging(dest):
-    """Remove abandoned staging files. Hold the exporter lock first."""
+    """Remove abandoned staging files in root and immediate clip subdirectories."""
     removed = 0
-    for path in dest.glob('.comfythings-*.ctpart'):
+    dirs = [dest]
+    videos_dir = dest / 'videos'
+    if videos_dir.is_dir() and not videos_dir.is_symlink():
+        dirs.append(videos_dir)
         try:
-            if path.is_file() and not path.is_symlink():
-                path.unlink()
-                removed += 1
-        except OSError as exc:
-            print('    WARNING: could not clear abandoned staging file %s: %s'
-                  % (path.name, exc), file=_ct_sys.stderr)
+            for entry in videos_dir.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    dirs.append(entry)
+        except OSError:
+            pass
+    for d in dirs:
+        for path in d.glob('.comfythings-*.ctpart'):
+            try:
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                    removed += 1
+            except OSError as exc:
+                print('    WARNING: could not clear abandoned staging file %s: %s'
+                      % (path.name, exc), file=_ct_sys.stderr)
     return removed
 
 
-def _ct_publish_temp(temp_path, destination, repair=False):
+def _ct_sync_dir(directory):
+    if _ct_os.name == 'nt':
+        return
+    try:
+        fd = _ct_os.open(str(directory), _ct_os.O_RDONLY)
+        try:
+            _ct_os.fsync(fd)
+        finally:
+            _ct_os.close(fd)
+    except OSError:
+        pass
+
+
+_CT_HARDLINK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (getattr(_ct_errno, 'ENOTSUP', None),
+                getattr(_ct_errno, 'EOPNOTSUPP', None),
+                getattr(_ct_errno, 'EPERM', None),
+                getattr(_ct_errno, 'EXDEV', None))
+    if e is not None
+)
+
+
+def _ct_link_or_copy_exclusive(src, dst):
+    """Create dst exclusively without overwriting; fall back on exFAT/FAT32/SMB."""
+    if dst.is_symlink() or dst.exists():
+        raise FileExistsError(str(dst))
+    try:
+        _ct_os.link(src, dst)
+        return 'linked'
+    except OSError as exc:
+        if exc.errno not in _CT_HARDLINK_UNSUPPORTED_ERRNOS:
+            raise
+    # Fallback for filesystems without hard links (caller holds output lock).
+    tmp = dst.parent / ('.comfythings-cp-' + str(_ct_os.getpid()) + '-' + dst.name + '.ctpart')
+    try:
+        _ct_shutil.copy2(src, tmp)
+        if dst.is_symlink() or dst.exists():
+            raise FileExistsError(str(dst))
+        _ct_os.replace(tmp, dst)
+        return 'copied'
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _ct_publish_temp(temp_path, destination, repair=False, *, sync_dirs=None):
     """Publish fully verified bytes atomically. Never overwrite a new export.
 
-    Hard-link publication is atomic and fails if another file owns the name.
-    Repair replaces only an already-identified CT export, under our lock.
+    Hard-link publication is atomic and fails if another file owns the name;
+    on exFAT/FAT32/SMB volumes lacking hard links, falls back safely under the
+    exporter output lock.
     """
     if repair:
-        if not destination.exists():
+        if not destination.exists() or destination.is_symlink():
             raise CTError('damaged export disappeared before repair; refusing replacement')
         _ct_os.replace(temp_path, destination)
     else:
-        _ct_os.link(temp_path, destination)  # exclusive, never overwrites
-        temp_path.unlink()
-    if _ct_os.name != 'nt':
-        # Sync directory metadata where supported. Some macOS filesystems
-        # reject directory fsync; a completed atomic publication is still good.
+        if destination.is_symlink():
+            raise CTError('refusing to overwrite symlink: ' + str(destination))
         try:
-            fd = _ct_os.open(str(destination.parent), _ct_os.O_RDONLY)
-            try:
-                _ct_os.fsync(fd)
-            finally:
-                _ct_os.close(fd)
-        except OSError:
-            pass
+            _ct_os.link(temp_path, destination)  # exclusive, never overwrites
+            temp_path.unlink()
+        except FileExistsError as exc:
+            raise CTError('destination already exists: ' + str(destination)) from exc
+        except OSError as exc:
+            if exc.errno not in _CT_HARDLINK_UNSUPPORTED_ERRNOS:
+                raise
+            if destination.is_symlink() or destination.exists():
+                raise CTError('destination already exists: ' + str(destination)) from exc
+            _ct_os.replace(temp_path, destination)
+    if sync_dirs is not None:
+        sync_dirs.add(destination.parent)
+        if temp_path.parent != destination.parent:
+            sync_dirs.add(temp_path.parent)
+    else:
+        _ct_sync_dir(destination.parent)
+        if temp_path.parent != destination.parent:
+            _ct_sync_dir(temp_path.parent)
+
+
+_CT_LIGHT_HISTORY_FIELDS = (
+    'wall_clock', 'clip_id', 'index_in_a_clip', 'seed', 'model',
+    'start_width', 'start_height', 'tensor_id', 'generated', 'reason',
+)
 
 
 def _ct_collect_history(conn, progress=None):
-    """Isolate broken history entries so other generations can still export."""
+    """Isolate broken history entries so other generations can still export.
+
+    Extracts only lightweight fields needed for sorting/preflight; full 115-field
+    dictionaries are parsed lazily on export to cut RAM usage sharply on large DBs.
+    """
     results, errors = [], []
     scanned = 0
     for lineage, logical, blob in conn.execute(
-            'SELECT __pk0,__pk1,p FROM tensorhistorynode ORDER BY __pk0,__pk1'):
+            'SELECT __pk0,__pk1,p FROM tensorhistorynode'):
         scanned += 1
         if progress is not None and scanned % 256 == 0:
             progress.update(scanned)
         try:
             tbl = CTFlatTable(blob)
-            if not tbl.get('generated') or tbl.get('reason') not in (0, 1):
+            if not tbl.get('generated', _CT_HISTORY_COMPILED) or tbl.get('reason', _CT_HISTORY_COMPILED) not in (0, 1):
                 continue
-            h = tbl.dump()
-            if int(h['seed']) < 0 or not h['model']:
+            model = tbl.get('model', _CT_HISTORY_COMPILED)
+            if not model:
                 raise CTError('generated-image entry has invalid model or seed')
-            unix_us, ts_kind = _ct_history_timestamp_us(h['wall_clock'])
-            results.append((unix_us, lineage, logical, ts_kind, blob, h))
+            wall_clock = tbl.get('wall_clock', _CT_HISTORY_COMPILED)
+            unix_us, ts_kind = _ct_history_timestamp_us(wall_clock)
+            light = {name: tbl.get(name, _CT_HISTORY_COMPILED) for name in _CT_LIGHT_HISTORY_FIELDS}
+            results.append((unix_us, lineage, logical, ts_kind, blob, light))
         except Exception as exc:
             errors.append((lineage, logical, str(exc)))
     if progress is not None:
@@ -2861,25 +1924,28 @@ def _ct_read_clips(conn, progress=None):
     Frame history fps_id is not actual playback FPS; the clip table is.
     The complete raw clip FlatBuffer is also preserved in every frame PNG.
     """
-    present = {r[0] for r in conn.execute('SELECT name FROM sqlite_master WHERE type="table"')}
+    present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if 'clip' not in present:
         return {}
     found = {}
-    scanned=0
+    scanned = 0
     for key, raw in conn.execute('SELECT __pk0,p FROM clip ORDER BY __pk0'):
         scanned += 1
         if progress is not None and scanned % 32 == 0:
             progress.update(scanned)
         if key in found:
             raise CTError('duplicate Draw Things clip ID: %s' % key)
-        table = CTFlatTable(raw)
-        clip_id = table.scalar(0, 'q', 0)
-        count = table.scalar(1, 'i', 0)
-        fps = table.scalar(2, 'd', 0.0)
-        width = table.scalar(3, 'i', 0)
-        height = table.scalar(4, 'i', 0)
-        audio_id = table.scalar(5, 'q', 0)
-        if (clip_id != key or not 0 < count <= 1_000_000 or
+        try:
+            table = CTFlatTable(raw)
+            clip_id = table.scalar(0, 'q', 0)
+            count = table.scalar(1, 'i', 0)
+            fps = table.scalar(2, 'd', 0.0)
+            width = table.scalar(3, 'i', 0)
+            height = table.scalar(4, 'i', 0)
+            audio_id = table.scalar(5, 'q', 0)
+        except (CTError, TypeError, ValueError, _ct_struct.error) as exc:
+            raise CTError('corrupt Draw Things clip record for clip ID %s: %s' % (key, exc)) from exc
+        if (clip_id != key or clip_id < 0 or not 0 < count <= 1_000_000 or
                 not _ct_math.isfinite(fps) or not 0 < fps < 10_000 or
                 not 0 < width <= CT_MAX_DIMENSION or
                 not 0 < height <= CT_MAX_DIMENSION or
@@ -2915,7 +1981,8 @@ def _ct_preflight_video(records, clips):
                 raise CTError('clip %s contains duplicate frame index %s' % (cid, idx))
             seen.add(idx)
         if len(seen) != clips[cid]['count']:
-            missing = sorted(set(range(clips[cid]['count'])) - seen)
+            missing = list(_ct_itertools.islice(
+                (i for i in range(clips[cid]['count']) if i not in seen), 13))
             warnings.append('clip %s: %s of %s frames present, missing zero-based indices: %s'
                             % (cid, len(seen), clips[cid]['count'],
                                ', '.join(map(str, missing[:12])) +
@@ -2936,7 +2003,7 @@ def _ct_preflight_video(records, clips):
                             'using stored clip count and original frame indexes for export'
                             % (cid, clips[cid]['count'], setting_summary))
     # A clip can have a database record even when no generated frames survive.
-    for cid in set(clips) - set(groups):
+    for cid in sorted(set(clips) - set(groups)):
         warnings.append('clip %s has no eligible generated frames' % cid)
     return groups, warnings
 
@@ -2979,6 +2046,8 @@ def _ct_ltx_family_workflow(config, *, family, task):
         warnings.append('LTX-2 native single-pass reference adapted to the recorded video settings.')
         if task == 't2v' and not _ct_explicit_video_task(meta):
             warnings.append('Source T2V/I2V task not confirmed; text-to-video baseline selected. No input image is fabricated.')
+    elif _ct_explicit_video_task(meta) == 'i2v' and task == 't2v':
+        warnings.append('Source task is explicitly I2V, but only the LTX-2.3 T2V baseline is registered; verify input conditioning in ComfyUI.')
     elif not _ct_explicit_video_task(meta):
         warnings.append('T2V versus I2V source task unconfirmed; no output frame is used as an input.')
     if task == 'i2v':
@@ -2988,6 +2057,11 @@ def _ct_ltx_family_workflow(config, *, family, task):
         # provenance and an honest informational-only workflow instead.
         w,a,n=_ct_video_workflow(meta,clip,0,resolution=None,reconstruct=False)
         return w,a,n+warnings+['No text encoder filename from official DT catalog.']
+    try:
+        sampler, schedule = sampler_mapping(str(meta.get('sampler') or ''), warnings)
+    except (ValueError, ConversionError):
+        sampler, schedule = 'euler', 'normal'
+        warnings.append('Sampler has no confirmed ComfyUI counterpart; provisional Euler/normal used.')
     body='\n'.join([
         'ORIGINAL DRAW THINGS VIDEO — '+family,
         'Model: '+original_model,
@@ -3056,12 +2130,8 @@ def _ct_ltx_family_workflow(config, *, family, task):
     seed=config['seed']
     steps=config['steps']
     cfg=config['guidance']
-    noise=g.add('RandomNoise','Recorded seed',[1350,40],[],[('NOISE','NOISE')],{'noise_seed':seed})
-    try:
-        sampler,schedule=sampler_mapping(str(meta.get('sampler') or ''),[])
-    except (ValueError,ConversionError):
-        sampler,schedule='euler','normal'
-        warnings.append('Sampler has no confirmed ComfyUI counterpart; provisional Euler/normal used.')
+    noise=g.add('RandomNoise','Recorded seed',[1350,40],[],[('NOISE','NOISE')],
+                {'noise_seed':seed},widgets=[seed,'fixed'])
     sampler_node=g.add('KSamplerSelect','Best-effort sampling method',[1350,260],[],
                        [('SAMPLER','SAMPLER')],{'sampler_name':sampler})
     guider=g.add('CFGGuider','Recovered guidance',[1850,0],
@@ -3442,7 +2512,8 @@ def _ct_choose_video_directory(root, clip, base_stem, dbname, claimed):
 
 
 def _ct_migrate_old_workflow_first_frame(videos_root, target_dir, dbname, clip_id,
-                                         first_history, *, dry_run=False):
+                                         first_history, *, dry_run=False,
+                                         expected_dims=None):
     """Move a verified first-frame PNG to <clip>/<clip>_workflow.png.
 
     Never mistake an unrelated or corrupted file for an owned export. The
@@ -3463,10 +2534,9 @@ def _ct_migrate_old_workflow_first_frame(videos_root, target_dir, dbname, clip_i
         if src.is_symlink() or not src.is_file():
             continue
         owner=_ct_provenance_in_file(src)
-        if owner and owner.get('content_type') in ('video_frame','video_workflow') and all(
-                owner.get(k)==v for k,v in expected.items()):
+        if owner and owner.get('content_type') in ('video_frame','video_workflow') and _ct_record_key_matches(owner, expected):
             scan=scan_png(src)  # validate PNG chunks and source file identity
-            if scan['dims'] != (h.get('width',scan['dims'][0]), h.get('height',scan['dims'][1])):
+            if expected_dims is not None and scan['dims'] != expected_dims:
                 raise CTError('legacy first-frame dimensions mismatch: '+str(src))
             matches.append(src)
     if not matches:
@@ -3477,7 +2547,7 @@ def _ct_migrate_old_workflow_first_frame(videos_root, target_dir, dbname, clip_i
     dst=target_dir / (target_dir.name+'_workflow.png')
     if dst.exists() or dst.is_symlink():
         owner=_ct_provenance_in_file(dst) if dst.is_file() and not dst.is_symlink() else None
-        if owner is None or not all(owner.get(k)==v for k,v in expected.items()):
+        if owner is None or not _ct_record_key_matches(owner, expected):
             raise CTError('unrelated destination blocks workflow migration: '+str(dst))
         # Leave source intact if different: may encode more source-side metadata.
         if not _ct_files_identical(src,dst):
@@ -3488,7 +2558,7 @@ def _ct_migrate_old_workflow_first_frame(videos_root, target_dir, dbname, clip_i
     else:
         if not dry_run:
             target_dir.mkdir(parents=True,exist_ok=True)
-            _ct_os.link(src,dst)
+            _ct_link_or_copy_exclusive(src, dst)
             if not _ct_files_identical(src,dst):
                 raise CTError('legacy workflow migration changed PNG bytes: '+str(src))
             src.unlink()
@@ -3533,7 +2603,7 @@ def _ct_normalize_legacy_video_audio(folder, dbname, clip_id, *, dry_run=False):
         return 'would-remove-duplicate' if dry_run else 'removed-duplicate'
     if dry_run:
         return 'would-rename'
-    _ct_os.link(legacy, named)  # exclusive, same-filesystem, retains timestamps
+    _ct_link_or_copy_exclusive(legacy, named)  # exclusive, retains timestamps
     if not _ct_files_identical(legacy, named):
         raise CTError('clip %s: migrated WAV content changed; keeping both files' % clip_id)
     legacy.unlink()
@@ -3574,11 +2644,12 @@ def _ct_reunite_video_frames(primary, splits, dbname, clip_id, *, dry_run=False)
     primary_marker = _ct_video_directory_owner(primary, dbname, clip_id)
     if primary_marker is None:
         raise CTError('canonical video directory ownership changed: ' + str(primary))
-    primary_wavs = sorted(primary.glob('*.wav')) if primary_marker['audio'] else []
+    primary_wavs = sorted(p for p in primary.iterdir() if p.is_file() and p.suffix.lower() == '.wav') if primary_marker['audio'] else []
     if len(primary_wavs) > 1:
-        if not _ct_files_identical(primary_wavs[0],primary_wavs[1]):
+        if any(not _ct_files_identical(primary_wavs[0], w) for w in primary_wavs[1:]):
             raise CTError('clip %s: multiple nonidentical WAVs in canonical folder' % clip_id)
     audio_reference = primary_wavs[0] if primary_wavs else None
+    planned_targets = {}
 
     for split in splits:
         marker = _ct_video_directory_owner(split, dbname, clip_id)
@@ -3589,7 +2660,7 @@ def _ct_reunite_video_frames(primary, splits, dbname, clip_id, *, dry_run=False)
                           'manual inspection required before folder reconciliation' %
                           (clip_id, split))
         if marker['audio']:
-            for src_wav in sorted(split.glob('*.wav')):
+            for src_wav in sorted(p for p in split.iterdir() if p.is_file() and p.suffix.lower() == '.wav'):
                 if audio_reference is None:
                     audio_reference = src_wav
                     audio_move = (src_wav, primary / (primary.name + '.wav'))
@@ -3604,29 +2675,36 @@ def _ct_reunite_video_frames(primary, splits, dbname, clip_id, *, dry_run=False)
             previous = _ct_provenance_in_file(src)
             if previous is None:
                 raise CTError('split PNG provenance disappeared: ' + str(src))
-            if dst.exists() or dst.is_symlink():
+            if dst in planned_targets:
+                prior_src, prior_prev = planned_targets[dst]
+                if prior_prev != previous:
+                    raise CTError('conflicting split PNGs for %s; refusing to merge' % dst)
+                if not _ct_files_identical(src, prior_src):
+                    raise CTError('same-provenance split PNG files differ; refusing to discard: ' + str(src))
+                redundant_pngs.append((src, prior_src))
+            elif dst.exists() or dst.is_symlink():
                 current = (_ct_provenance_in_file(dst)
                            if dst.is_file() and not dst.is_symlink() else None)
                 if current != previous:
                     raise CTError('conflicting destination PNG; refusing to merge: ' + str(dst))
                 if not _ct_files_identical(src, dst):
                     raise CTError('same-provenance PNG files differ; refusing to discard: ' + str(src))
-                redundant_pngs.append(src)
+                redundant_pngs.append((src, dst))
             else:
+                planned_targets[dst] = (src, previous)
                 migrations.append((src, dst))
 
     if dry_run:
         return len(migrations), len(redundant_pngs), len(redundant_wavs)
     for src, dst in ([audio_move] if audio_move else []) + migrations:
-        # Exclusive link prevents overwriting an existing destination, even
-        # if its contents have changed since preflight. Both live on same
-        # filesystem by virtue of sharing a parent output directory.
-        _ct_os.link(src, dst)
+        _ct_link_or_copy_exclusive(src, dst)
         src.unlink()
     # Reread before removing redundant files, guarding against modifications
     # after preflight. This also repairs a previous interrupted link+unlink.
-    for src in redundant_pngs:
-        dst = primary / src.name
+    for src, ref in redundant_pngs:
+        dst = primary / src.name if ref.parent == primary else ref
+        if not dst.exists():
+            dst = primary / src.name
         if not _ct_files_identical(src, dst):
             raise CTError('duplicate PNG changed during reconciliation: ' + str(src))
         src.unlink()
@@ -3655,47 +2733,58 @@ def _ct_windows_filetime_from_unix_us(unix_us):
     return value
 
 
+if _ct_sys.platform == 'darwin':
+    class _CTAttrList(ctypes.Structure):
+        _fields_ = [('bitmapcount', ctypes.c_ushort), ('reserved', ctypes.c_ushort),
+                    ('commonattr', ctypes.c_uint), ('volattr', ctypes.c_uint),
+                    ('dirattr', ctypes.c_uint), ('fileattr', ctypes.c_uint),
+                    ('forkattr', ctypes.c_uint)]
+
+    class _CTTimeSpec(ctypes.Structure):
+        _fields_ = [('tv_sec', ctypes.c_long), ('tv_nsec', ctypes.c_long)]
+
+    _CT_LIBC = None
+    _CT_FSOPT_NOFOLLOW = 0x00000001
+
+    def _ct_get_setattrlist():
+        global _CT_LIBC
+        if _CT_LIBC is None:
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            libc.setattrlist.argtypes = (ctypes.c_char_p, ctypes.POINTER(_CTAttrList),
+                                         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
+            libc.setattrlist.restype = ctypes.c_int
+            _CT_LIBC = libc
+        return _CT_LIBC
+
+
 def _ct_set_created_time(path, unix_us, *, set_birthtime):
     # All three Windows Explorer dates (Created, Modified, Accessed) must
-    # follow the original DT generation history. os.utime only sets the latter
-    # two on Windows. File times are set on the temporary file *before* atomic
-    # publication so hard-link/repair operations retain source Created date.
+    # follow the original DT generation history.
+    path = _ct_Path(path)
     if _ct_os.name == 'nt':
         filetime = _ct_windows_filetime_from_unix_us(unix_us)
         _native_times(path, (filetime, filetime, filetime))
         return
-    # On macOS, Date Created is set by default; use --no-set-birthtime to opt out.
-    ns = int(unix_us)*1000
-    _ct_os.utime(path, ns=(ns, ns))
+    ns = int(unix_us) * 1000
+    try:
+        _ct_os.utime(path, ns=(ns, ns), follow_symlinks=False)
+    except (NotImplementedError, TypeError):
+        _ct_os.utime(path, ns=(ns, ns))
     if set_birthtime and _ct_sys.platform == 'darwin':
-        # macOS setattrlist expects a bare struct timespec for a write, NOT
-        # getattrlist's length-prefixed attribute-return buffer. The function
-        # is supported by APFS and HFS+; other mounted filesystems may reject it.
-        import ctypes
-        class AttrList(ctypes.Structure):
-            _fields_ = [('bitmapcount', ctypes.c_ushort), ('reserved', ctypes.c_ushort),
-                        ('commonattr', ctypes.c_uint), ('volattr', ctypes.c_uint),
-                        ('dirattr', ctypes.c_uint), ('fileattr', ctypes.c_uint),
-                        ('forkattr', ctypes.c_uint)]
-        class TimeSpec(ctypes.Structure):
-            _fields_ = [('tv_sec', ctypes.c_long), ('tv_nsec', ctypes.c_long)]
-        attrs = AttrList(5, 0, 0x00000200, 0, 0, 0, 0)
+        attrs = _CTAttrList(5, 0, 0x00000200, 0, 0, 0, 0)
         sec, micro = divmod(int(unix_us), 1_000_000)
-        when = TimeSpec(sec, micro*1000)
-        libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-        libc.setattrlist.argtypes = (ctypes.c_char_p, ctypes.POINTER(AttrList),
-                                     ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
-        libc.setattrlist.restype = ctypes.c_int
+        when = _CTTimeSpec(sec, micro * 1000)
+        libc = _ct_get_setattrlist()
         rv = libc.setattrlist(_ct_os.fsencode(path), ctypes.byref(attrs),
-                             ctypes.byref(when), ctypes.sizeof(when), 0)
+                              ctypes.byref(when), ctypes.sizeof(when), _CT_FSOPT_NOFOLLOW)
         if rv != 0:
             raise OSError(ctypes.get_errno(), 'macOS filesystem refused to set Date Created', str(path))
-        # Finder/Unix stat can have small rounding differences when exposed
-        # through floating-point st_birthtime on older Python versions.
-        created = path.stat()
+        created = _ct_os.lstat(path)
         if hasattr(created, 'st_birthtime_ns'):
-            actual = created.st_birthtime_ns
-            if abs(actual-ns) > 1000:
+            if abs(created.st_birthtime_ns - ns) > 1000:
+                raise OSError('macOS birthtime verification mismatch: ' + str(path))
+        elif hasattr(created, 'st_birthtime'):
+            if abs(created.st_birthtime - (int(unix_us) / 1_000_000.0)) > 1.0:
                 raise OSError('macOS birthtime verification mismatch: ' + str(path))
 
 
@@ -3705,33 +2794,19 @@ def _ct_read_only_connection(db, *, check_integrity=True):
     db = _ct_Path(db).resolve()
     if not db.is_file():
         raise CTError('database not found: ' + str(db))
-    # pathlib encodes Windows drive letters, spaces, '#', '?' and Unicode
-    # correctly as a file URI. A hand-built 'file:C:/...?' is ambiguous on
-    # Windows and can misread valid filenames containing URI metacharacters.
     c = _ct_sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)
     try:
         if check_integrity:
             answer = c.execute('PRAGMA quick_check').fetchone()
             if answer is None or answer[0] != 'ok':
                 raise CTError('SQLite quick_check failed: ' + str(answer))
-        tables = {x[0] for x in c.execute('SELECT name FROM sqlite_master WHERE type="table"')}
+        tables = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'tensorhistorynode', 'tensordata', 'tensors', 'texthistorynode'} <= tables:
             raise CTError('unsupported Draw Things database schema')
-    except Exception:
+    except BaseException:
         c.close()
         raise
     return c
-
-
-def _ct_iter_records(conn):
-    for lineage, logical, blob in conn.execute('SELECT __pk0,__pk1,p FROM tensorhistorynode ORDER BY __pk0,__pk1'):
-        tbl = CTFlatTable(blob)
-        if not tbl.get('generated') or tbl.get('reason') not in (0, 1):
-            continue
-        record = tbl.dump()
-        if int(record['seed']) < 0 or not record['model']:
-            continue
-        yield (lineage, logical, blob, record)
 
 
 def _ct_tensor_index(conn, progress=None):
@@ -3741,6 +2816,7 @@ def _ct_tensor_index(conn, progress=None):
     silently taking whichever SQLite row happened to come last.
     """
     idx = {}
+    scanned = 0
     for scanned, (lin, logical, slot, blob) in enumerate(
             conn.execute('SELECT __pk0,__pk1,__pk2,p FROM tensordata'), 1):
         if progress is not None and scanned % 256 == 0:
@@ -3755,7 +2831,7 @@ def _ct_tensor_index(conn, progress=None):
             tensor_id = item.scalar(8, 'q', 0)
             width = item.scalar(5, 'i', 0)
             height = item.scalar(6, 'i', 0)
-            if (not tensor_id or not 0 < width <= CT_MAX_DIMENSION or
+            if (tensor_id <= 0 or not 0 < width <= CT_MAX_DIMENSION or
                     not 0 < height <= CT_MAX_DIMENSION or
                     width * height > CT_SAFE_TOTAL_PIXELS):
                 raise CTError('invalid dimensions or image tensor ID')
@@ -3764,7 +2840,7 @@ def _ct_tensor_index(conn, progress=None):
             idx[key] = CTError('bad image tensor for lineage=%s logical_time=%s: %s'
                                % (lin, logical, exc))
     if progress is not None:
-        progress.update(scanned if idx else 0)
+        progress.update(scanned)
     return idx
 
 
@@ -3985,6 +3061,18 @@ def _ct_resolve_still_tensor_references(conn, index, histories, progress=None, *
         if progress is not None:
             progress.update(0)
         return {}
+    # Check index BEFORE scanning tensordata so we fail fast on unindexed DBs.
+    try:
+        plan = ' '.join(str(row[3]).upper() for row in conn.execute(
+            'EXPLAIN QUERY PLAN SELECT length(data) FROM tensors WHERE name=?',
+            ('tensor_history_0',)))
+        indexed = 'SEARCH ' in plan and 'SCAN ' not in plan
+    except Exception:
+        indexed = False
+    if not indexed:
+        if progress is not None:
+            progress.update(0)
+        return {}
     # Count distinct history references, not duplicated slot rows.
     references = {}
     candidates = {key: [] for key in targets}
@@ -4004,24 +3092,12 @@ def _ct_resolve_still_tensor_references(conn, index, histories, progress=None, *
             if valid:
                 references.setdefault(tid, set()).add(key)
             if key in targets:
-                # Preserve which fields are present, not just their numeric
-                # default values. Draw Things encodes empty placeholders as
-                # tensor-ID field absent (there is no tensor ID zero BLOB).
                 no_id_field = (data._offset(8) is None if
                                allow_empty_slot and hasattr(data, '_offset') else False)
                 candidates[key].append((slot, tid, width, height, valid, no_id_field))
         except Exception:
             if key in targets:
                 candidates[key].append(None)
-    # This target table is normally indexed by name. Without a usable index,
-    # refuse costly per-candidate access (and don't misreport a source tensor).
-    try:
-        plan = ' '.join(str(row[3]).upper() for row in conn.execute(
-            'EXPLAIN QUERY PLAN SELECT length(data) FROM tensors WHERE name=?',
-            ('tensor_history_0',)))
-        indexed = 'SEARCH ' in plan and 'SCAN ' not in plan
-    except Exception:
-        indexed = False
     resolved = {}
     for i, key in enumerate(sorted(targets), 1):
         if progress is not None and (i % 25 == 0 or i == len(targets)):
@@ -4115,7 +3191,7 @@ def _ct_resolve_still_tensor_references(conn, index, histories, progress=None, *
                         key not in out_refs or
                         not all(lin == key[0] and logical > key[1]
                                 for lin, logical in out_refs if (lin, logical) != key) or
-                        not any(logical < key[1] for _, logical in source_refs)):
+                        not any(lin == key[0] and logical < key[1] for lin, logical in source_refs)):
                     continue
                 eligible.append(candidate)
             if len(eligible) == 1:
@@ -4171,7 +3247,17 @@ def _ct_resolve_video_tensor_streams(conn, index, clip_groups, clips, progress=N
     length, NEVER tensor payloads. The actual FPZIP stream is decoded later.
     """
     repaired = {}
-    scanned_frames=0
+    scanned_frames = 0
+    try:
+        plan = conn.execute(
+            'EXPLAIN QUERY PLAN SELECT length(data) FROM tensors WHERE name=?',
+            ('tensor_history_0',)).fetchall()
+        indexed = any('USING' in str(r[-1]).upper() and 'SCAN' not in str(r[-1]).upper() for r in plan)
+    except Exception:
+        indexed = False
+    if not indexed:
+        return repaired
+    payload_cache = {}
     for cid, rows in clip_groups.items():
         if progress is not None:
             progress.update(scanned_frames)
@@ -4181,7 +3267,6 @@ def _ct_resolve_video_tensor_streams(conn, index, clip_groups, clips, progress=N
         clip = clips[cid]
         dimensions = (clip['width'], clip['height'])
         slots_by_frame = []
-        payload_cache = {}
         # A clip's frames are already sorted by original index_in_a_clip.
         # Refuse to infer a cross-frame stream on incomplete clip histories.
         if len(rows) != clip['count']:
@@ -4197,7 +3282,7 @@ def _ct_resolve_video_tensor_streams(conn, index, clip_groups, clips, progress=N
                     tid = data.scalar(8, 'q', 0)
                     width = data.scalar(5, 'i', 0)
                     height = data.scalar(6, 'i', 0)
-                    if (not tid or (width, height) != dimensions or
+                    if (tid <= 0 or (width, height) != dimensions or
                             width > CT_MAX_DIMENSION or height > CT_MAX_DIMENSION or
                             width * height > CT_SAFE_TOTAL_PIXELS):
                         continue
@@ -4280,23 +3365,37 @@ def _ct_resolve_video_tensor_streams(conn, index, clip_groups, clips, progress=N
 
 def _ct_decode_pixels(conn, tensor_id, width, height):
     try:
-        import fpzip
-        import numpy as np
+        fpzip = _ct_fpzip()
+        np = _ct_np()
     except ImportError as exc:
         raise CTError('image extraction requires: python3 -m pip install numpy fpzip') from exc
-    if width > CT_MAX_DIMENSION or height > CT_MAX_DIMENSION or width*height > CT_SAFE_TOTAL_PIXELS:
+    if (not 0 < width <= CT_MAX_DIMENSION or
+            not 0 < height <= CT_MAX_DIMENSION or
+            width * height > CT_SAFE_TOTAL_PIXELS):
         raise CTError('unreasonable tensor image size')
-    row = conn.execute('SELECT data FROM tensors WHERE name=?', ('tensor_history_'+str(tensor_id),)).fetchone()
+    meta_row = conn.execute('SELECT length(data) FROM tensors WHERE name=?',
+                            ('tensor_history_' + str(tensor_id),)).fetchone()
+    if meta_row is None or not meta_row[0] or meta_row[0] <= 0:
+        raise CTError('image tensor not found: ' + str(tensor_id))
+    # Cap compressed blob size defensively before calling C++ fpzip.decompress.
+    if meta_row[0] > max(64 * 1024 * 1024, width * height * 16):
+        raise CTError('image tensor blob exceeds safe size limit: ' + str(tensor_id))
+    row = conn.execute('SELECT data FROM tensors WHERE name=?', ('tensor_history_' + str(tensor_id),)).fetchone()
     if row is None:
         raise CTError('image tensor not found: ' + str(tensor_id))
     try:
         decompressed = fpzip.decompress(row[0], order='C')
     except Exception as exc:
         raise CTError('FPZIP decode failed for tensor ' + str(tensor_id) + ': ' + str(exc)) from exc
-    arr = np.asarray(decompressed, dtype=np.float32)
-    if arr.size != width * height * 3:
-        raise CTError(f'tensor shape mismatch for id {tensor_id}: {arr.shape}, expected {width}x{height}x3')
-    arr = arr.reshape((height, width, 3))
+    if decompressed.dtype.kind != 'f':
+        raise CTError(f'tensor dtype mismatch for id {tensor_id}: {decompressed.dtype}')
+    shape = decompressed.shape
+    non_singleton = tuple(d for d in shape if d != 1)
+    if (decompressed.size != width * height * 3 or
+            (non_singleton not in ((height, width, 3), (height * width * 3,)) and
+             shape[-3:] != (height, width, 3))):
+        raise CTError(f'tensor shape mismatch for id {tensor_id}: {shape}, expected {height}x{width}x3')
+    arr = np.asarray(decompressed, dtype=np.float32).reshape((height, width, 3))
     if not np.isfinite(arr).all():
         raise CTError('image contains non-finite FPZIP values')
     return arr
@@ -4378,33 +3477,33 @@ class _CTProgress:
                 _ct_os.environ.get('ConEmuANSI', '').upper() == 'ON' or
                 _ct_os.environ.get('TERM', '').startswith(('xterm', 'vt100'))))
         try:
-            '█▓▒░·'.encode(self.stream.encoding or 'utf-8', 'strict')
+            '█▓▒░·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'.encode(self.stream.encoding or 'utf-8', 'strict')
             self.unicode = True
         except (UnicodeError, LookupError):
             self.unicode = False
         self._last_width = 0
         self._visible = False
         # Display-only thread: no SQLite, FPZIP, PNG or FFmpeg operations.
-        # Share a lock with the caller's progress writes to avoid corrupting
-        # terminal redraws during multi-minute image/video operations.
-        import threading
-        self._draw_lock = threading.RLock()
-        self._anim_stop = threading.Event()
+        self._draw_lock = _ct_threading.RLock()
+        self._anim_stop = _ct_threading.Event()
         self._anim_thread = None
         self._anim_enabled = bool(animate and self.active)
         self._anim_frame = 0
         self._last_detail = ''
         if self._anim_enabled:
-            self._anim_thread = threading.Thread(
+            self._anim_thread = _ct_threading.Thread(
                 target=self._animate_progress, daemon=True, name='CT-progress-spinner')
             self._anim_thread.start()
 
     def _animate_progress(self):
         while not self._anim_stop.wait(0.18):
-            with self._draw_lock:
-                if self._visible and self._anim_enabled and self.done < self.total:
-                    self._anim_frame += 1
-                    self._show_locked(self._last_detail)
+            try:
+                with self._draw_lock:
+                    if self._visible and self._anim_enabled and self.done < self.total:
+                        self._anim_frame += 1
+                        self._show_locked(self._last_detail)
+            except (OSError, ValueError):
+                break
 
     def _stop_animation(self):
         thread = self._anim_thread
@@ -4423,41 +3522,34 @@ class _CTProgress:
 
     def _line(self, detail):
         """Compact human-facing progress; diagnostic counts are reported separately."""
-        columns = max(38, _ct_shutil.get_terminal_size(fallback=(100, 24)).columns)
+        columns = max(10, _ct_shutil.get_terminal_size(fallback=(100, 24)).columns)
         spinner = ''
         if self._anim_enabled and self.done < self.total:
             frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' if self.unicode else '|/-\\'
             spinner = ' ' + frames[self._anim_frame % len(frames)]
-        # Reserve width for the added indicator without removing any existing
-        # percent, count, detail, status or completed text.
-        available = columns - 1 - len(spinner)
+        available = max(1, columns - 1 - len(spinner))
         ratio = self.done / self.total if self.total else 1.0
         percent = int(ratio * 100)
         summary = f' {percent:>3}%'
         if self.done == self.total:
             summary += '  Complete'
-        # Count selected PNG histories (still images AND individual video frames).
-        # Keep this on the same live terminal line as the percentage.
         summary += f' ({self.done}/{self.total})'
-        # Reserve room for a short video/phase status on the SAME updating line.
         status = ''
         if self.show_detail and detail:
+            clean = str(detail).replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
             room = max(0, available - 17 - len(summary))
             if room >= 14:
-                status = ' | ' + str(detail)[:room - 3]
+                status = ' | ' + clean[:room - 3]
         max_bar = 34 if columns >= 70 else 24
-        # No bracket-shaped endcaps; the bar stands on its own.
         bar_width = max(1, min(max_bar, available - len(summary) - len(status) - 1))
         filled = max(0, min(bar_width, int(ratio * bar_width)))
         if self.unicode:
             if filled == bar_width or filled < 4:
                 head = '█' * filled
             else:
-                # The filled portion ends in a three-cell fade.
                 head = '█' * (filled - 3) + '▓▒░'
             tail = '·' * (bar_width - filled)
         else:
-            # Encoding-safe fallback for legacy terminal streams.
             head = '#' * filled
             if 0 < filled < bar_width:
                 head = head[:-1] + '>'
@@ -4469,7 +3561,11 @@ class _CTProgress:
                    '\x1b[38;5;45m')
             bar = (hue + head + '\x1b[0m\x1b[2m' + tail + '\x1b[0m')
         line = ' ' + bar + summary + status + spinner
-        return line, 1 + bar_width + len(summary) + len(status) + len(spinner)
+        visible = 1 + bar_width + len(summary) + len(status) + len(spinner)
+        if visible > columns - 1 and not self.color:
+            line = line[:max(1, columns - 1)]
+            visible = len(line)
+        return line, visible
 
     def _clear_locked(self):
         if not self.active or not self._visible:
@@ -4507,14 +3603,17 @@ class _CTProgress:
         print(text, file=_ct_sys.stderr if error else _ct_sys.stdout)
 
     def advance(self, kind, detail=''):
-        self.done += 1
-        if kind == 'saved':
-            self.saved += 1
-        elif kind == 'reused':
-            self.reused += 1
-        elif kind == 'error':
-            self.errors += 1
-        self.show(detail)
+        with self._draw_lock:
+            self.done += 1
+            if kind == 'saved':
+                self.saved += 1
+            elif kind == 'reused':
+                self.reused += 1
+            elif kind == 'error':
+                self.errors += 1
+            self._last_detail = detail
+            if self.active:
+                self._show_locked(detail)
 
     def finish(self):
         self._stop_animation()
@@ -4535,42 +3634,52 @@ class _CTActivity:
     The worker never touches the SQLite connection. No non-TTY animation.
     """
     def __init__(self, label, *, enabled=True):
-        import threading
         self.label = label
         self.stream = _ct_sys.stdout
         self.enabled = bool(enabled and self.stream.isatty() and
                             _ct_os.environ.get('TERM', '') != 'dumb')
+        try:
+            '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'.encode(self.stream.encoding or 'utf-8', 'strict')
+            self._chars = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+        except (UnicodeError, LookupError):
+            self._chars = '|/-\\'
         self.started = _ct_time.monotonic()
-        self.event = threading.Event()
+        self.event = _ct_threading.Event()
         self.thread = None
         self.width = 0
         if self.enabled:
-            self.thread = threading.Thread(target=self._animate, daemon=True)
+            self.thread = _ct_threading.Thread(target=self._animate, daemon=True)
             self.thread.start()
         else:
             print('    ' + label + '...', flush=True)
 
     def _animate(self):
-        chars = '|/-\\' if _ct_os.name == 'nt' else '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+        chars = self._chars
         i = 0
         while not self.event.is_set():
-            terminal = _ct_shutil.get_terminal_size(fallback=(100, 24)).columns
-            duration = _CTProgress._elapsed(_ct_time.monotonic()-self.started)
-            suffix = f' {chars[i % len(chars)]} {duration} elapsed'
-            available = max(10, terminal - 2 - len(suffix))
-            line = '    ' + self.label[:available] + suffix
-            self.stream.write('\r' + line + ' ' * max(0, self.width-len(line)))
-            self.stream.flush()
-            self.width = len(line)
-            i += 1
+            try:
+                terminal = _ct_shutil.get_terminal_size(fallback=(100, 24)).columns
+                duration = _CTProgress._elapsed(_ct_time.monotonic() - self.started)
+                suffix = f' {chars[i % len(chars)]} {duration} elapsed'
+                available = max(1, terminal - 5 - len(suffix))
+                line = ('    ' + self.label[:available] + suffix)[:max(1, terminal - 1)]
+                self.stream.write('\r' + line + ' ' * max(0, self.width - len(line)))
+                self.stream.flush()
+                self.width = len(line)
+                i += 1
+            except (OSError, ValueError):
+                break
             self.event.wait(0.18)
 
     def stop(self):
         if self.thread is not None:
             self.event.set()
             self.thread.join()
-            self.stream.write('\r' + ' ' * self.width + '\r')
-            self.stream.flush()
+            try:
+                self.stream.write('\r' + ' ' * self.width + '\r')
+                self.stream.flush()
+            except (OSError, ValueError):
+                pass
             self.thread = None
 
 
@@ -4622,7 +3731,7 @@ class _CTPreparation:
             self.activity.stop()
             self.activity = None
         if self.bar:
-            self.bar.clear()
+            self.bar.cancel()
             self.bar = None
 
 
@@ -4655,6 +3764,9 @@ class _CTVideoStatus:
     def encoding(self, total, fmt):
         if not self.enabled:
             return
+        if self.bar is not None:
+            self.bar.cancel()
+            self.bar = None
         if self.activity is not None:
             self.activity.stop()
             self.activity = None
@@ -4668,7 +3780,8 @@ class _CTVideoStatus:
     @done.setter
     def done(self, value):
         if self.bar is not None:
-            self.bar.done = value
+            with self.bar._draw_lock:
+                self.bar.done = value
 
     def show(self, detail=''):
         if self.bar is not None:
@@ -4705,47 +3818,41 @@ def _ct_diagnostic_report(video_warnings, history_errors, export_errors, *, verb
     counts=defaultdict(list)
     remaining=[]
     for warning in video_warnings:
-        match=_ct_re.fullmatch(
-            r'clip (\d+): stored clip length=(\d+); historical generation '
-            r'numFrames=(\d+) \((\d+) frame histories\); '
-            r'using stored clip count and original frame indexes for export',warning)
+        match = _CT_DIAG_COUNT_RE.fullmatch(warning)
         if match:
-            cid,stored,requested,histories=map(int, match.groups())
-            counts[(stored,requested,histories)].append(cid)
+            cid, stored, requested, histories = map(int, match.groups())
+            counts[(stored, requested)].append(cid)
         else:
             remaining.append(warning)
     if not (counts or remaining or history_errors or export_errors):
         return
     print('\nDiagnostics:')
     if counts:
-        import textwrap
         print(f'    Video frame-count discrepancies: {sum(map(len,counts.values()))} clip(s)')
-        columns=max(50,_ct_shutil.get_terminal_size(fallback=(100,24)).columns)
-        for (stored,requested,histories), ids in sorted(counts.items()):
-            message=(f'      {stored} stored / {requested} requested: '
-                     f'{len(ids)} clip(s) ({_ct_compact_clips(ids)})')
-            print(textwrap.fill(message,width=columns-1,
-                                subsequent_indent='          ',break_long_words=False))
+        columns = max(50, _ct_shutil.get_terminal_size(fallback=(100, 24)).columns)
+        for (stored, requested), ids in sorted(counts.items()):
+            message = (f'      {stored} stored / {requested} requested: '
+                       f'{len(ids)} clip(s) ({_ct_compact_clips(ids)})')
+            print(textwrap.fill(message, width=columns - 1,
+                                subsequent_indent='          ', break_long_words=False))
         print('      Action: Using stored frame counts and original frame indexes.')
     for item in remaining:
         print('    WARNING: ' + item)
     if history_errors:
         print(f'    ERROR: {len(history_errors)} invalid generation history record(s)')
         if verbose:
-            for lin,logical,reason in history_errors:
+            for lin, logical, reason in history_errors:
                 print(f'      lineage={lin} logical_time={logical}: {reason}')
     if export_errors:
         print(f'    ERROR: {len(export_errors)} export failure(s)')
-        ambiguous=[]
-        other=[]
-        for label,problem in export_errors:
-            matched=_ct_re.fullmatch(
-                r'ambiguous image tensor references for lineage=(\d+) logical_time=(\d+)',
-                problem)
-            if matched:
-                ambiguous.append((int(matched[1]),int(matched[2]),label))
+        ambiguous = []
+        other = []
+        for label, problem in export_errors:
+            matched = _CT_DIAG_KEY_RE.fullmatch(problem.removeprefix('ambiguous image tensor references for '))
+            if problem.startswith('ambiguous image tensor references for ') and matched:
+                ambiguous.append((int(matched[1]), int(matched[2]), label))
             else:
-                other.append((label,problem))
+                other.append((label, problem))
         if ambiguous:
             print(f'      Ambiguous image tensor references: {len(ambiguous)}')
             print('        Affected lineages: ' + _ct_compact_clips(lin for lin,_,_ in ambiguous))
@@ -4810,32 +3917,50 @@ del _dt_suffix, _dt_name
 _CT_DT_CATALOG_ROWS_JSON = r'''[{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1001176_jibmixflux_fp8v4canvasgalore_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1002647_pixelwave_flux1schnell03_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1004235_artsydream_v2fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1004320_artsydream_v2fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1006775_iniversemixsfwnsfw_f1drealguofengfp8v20_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1023471_artsydream_v3fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1023964_artsydream_v3fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1024165_ratatoskranimalcreature_v594fp8dev1hybrid_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1031531_iniversemixsfwnsfw_f1drealnsfwguofengv2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1035832_c4pacitor_av2beta_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1045901_copaxtimeless_fluxrealfast_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1048219_demoncoresfwnsfw_fluxv13_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1050076_fluxmania_i_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1052470_acornisspinningflux_aisf11h8stpchinfx_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1054490_flux1_v10fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1055211_agflux_v21fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1068773_genovaapex_s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1070930_artsydream_v4fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1071391_artsydream_v4fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1085190_copaxtimeless_xplus2basetrain_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1086868_c4pacitor_sv2alpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1087807_redcraftcadsupdatedjun1_revealnsfw_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1093373_redcraftcadsupdatedjun1_rasch1forge_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1095703_ultrarealfinetune_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1095910_agfluxfillnsfwfp8_agfluxfillnsfwv17fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1103485_flux1_v10fp8schnell_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1108227_illustrationjuanerghibli_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1111281_genovaapex_real_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1115605_redcraftcadsupdatedjun1_rasch2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1123235_c4pacitor_dv2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1126942_fluxedupfluxnsfw_21_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1134093_copaxtimeless_xplusmix3_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1136364_artsydream_v5fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1136806_artsydream_v5fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1138590_redbluefantasy_fluxv10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1148473_copaxtimeless_xplusmix3dark_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1159932_colossusprojectflux_v42aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1164498_ultrarealfinetune_v20_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1171942_redcraftcadsupdatedjun1_revealultrav35_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1178183_centerfoldflux_v35fp8e54steps_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1181877_project0_v10fp8unetonly_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1182699_fluxedupfluxnsfw_22_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1186008_rayflux_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1187144_8stepscrearthyperflux_v30hyperdevfp8unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1193229_jibmixflux_v7pixelheavenbeta_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1201074_redcraftcadsupdatedjun1_turborevealhotfix21_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1209969_genovaapex_plus_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1213097_artsydream_v6fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1213649_artsydream_v6fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1215918_illustrationjuanerghibli_v20_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1217501_copaxtimeless_xplusmix4_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1219311_flux1_v20fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1224657_edgeofreality_v30_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1244250_agflux_v3fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1247362_majicflus_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1249092_project0_v20fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1249359_moxiefusionflux_v141s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1249496_project0_v20fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1249737_jibmixflux_v72pixelheaven_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1254943_hyperfluxdedistilled_hyper16stepsfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1255083_hyperfluxdedistilled_hyper8stepsfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1255371_moxiefusionflux_v141d_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1288366_nepotism_xdit_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1292596_moxiefusionflux_v15s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1298942_acornisspinningflux_aisfhyper8stepv15_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1305680_fluxedupfluxnsfw_24_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1308101_originbyn0utis_fluxfp8v1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1308180_artsyvibe_v1fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1308807_artsyvibe_v1fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1315145_8stepscrearthyperflux_v40hyperdevfp8unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1315432_redcraftcadsupdatedjun1_newreveal_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1319871_flux1_v30fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1320268_project0_v30artfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1326315_nepotism_xidit_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1329004_genovaapex_1618experiment_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1338565_copaxtimeless_xpluscartoon_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1344905_redcraftcadsupdatedjun1_rasch3rushreveal_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1355240_jibmixflux_v78cleartextfocus_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1357212_demoncoresfwnsfw_v25helheimprojectaio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1374658_acornisspinningflux_aisfluxv15_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1389019_jibmixflux_v8accentueightnow_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1413133_ultrarealfinetune_v4_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1442202_flux1_v30papfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1443922_colossusprojectflux_v50aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1445047_redcraftcadsupdatedjun1_f1fillnsfw_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1450688_acornisspinningflux_aisfdedistilledv15_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1451754_project0_real1smfp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1453489_moxieflux1ds_v16d_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1454015_ultrarealfinetune_v1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1462430_colossusprojectflux_v50fp8unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1463804_fluxmania_iv_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1466679_fluxedupfluxnsfw_25_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1473409_moxiefusionflux_v16s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1495910_colossusprojectflux_v44aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1505959_msfluxsfwnsfwv3_v3_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1507835_colossusprojectflux_v50aiobehemoth_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1519030_flux1eastfp8_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1519446_flux1eastfp8_fill_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1519790_flux1eastfp8_canny_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1519801_flux1eastfp8_depth_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1539776_fluxmania_v_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1550408_redcraftcadsupdatedjun1_realreveal5_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1576605_redcraftcadsupdatedjun1_reveal5sfwultra_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1591370_project0_real1smv2fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1596255_project0_real1smv2fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1637227_ratatoskranimalcreature_v667fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1637484_ratatoskranimalcreature_v667fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1656743_acornisspinningflux_aisfv169_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1677057_edgeofreality_32beyondreality_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1693152_8stepscrearthyperflux_creartultimate_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1700674_c4pacitor_dv3alpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1700814_fluxedupfluxnsfw_40devfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1703060_colossusprojectflux_v90aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1703341_realdream_flux1v1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1718411_moxiefusionflux_17d_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1742386_moxiefusionflux_v17s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1745151_redcraftcadsupdatedjun1_redediticedit11_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1755367_jibmixflux_v85consisteight_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1769925_fluxmania_legacy_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1785042_rayflux_v30aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1802008_moxieflux1ds_v17s_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1823302_fluxedupfluxnsfw_41_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1831456_genovaapex_genovav2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1840540_artsyvibe_v2fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1842885_artsyvibe_v2fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1845222_centerfoldflux_v40fp8e5m2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1846322_colossusprojectflux_v10aiofp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1848909_colossusprojectflux_v10unetonlyfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1849802_redcraftcadsupdatedjun1_redomniflux1dreamo_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1851709_colossusprojectflux_v10behemothaiofp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1855312_colossusprojectflux_v10unetonlyfp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1860608_colossusprojectflux_v10bfp8aiobobfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1868950_gonzalomoxlfluxpony_v03fluxityfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1875661_project0_real1smv3fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1878051_project0_real1smv3fp8aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"1883195_gonzalomoxlfluxpony_v10fluxityfp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"2dn_clip_vit_l14_f16.ckpt","file":"2dn_f16.ckpt","text_encoder":"2dn_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"742904_thearamintaexperiment_flux1a1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"752959_flux1devasian_v10fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"765642_colorfulasiangirlflux_beta_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"778112_copaxtimeless_xplus1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"783956_copaxtimeless_xplusunrealfast_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"791130_xehentaianimeflux_03_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"793143_ratatoskranimalcreature_v29_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"795206_fenrisxlflux_fenrisfluxv1fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"796103_jibmixflux_fp16v1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"801556_copaxtimeless_xplusposes_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"806846_projectgaiaflux1d_v10unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"807911_xehentaianimeflux_04_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"808159_bluepencilflux1_v010_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"826571_pixelwave_flux1dev02_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"835047_ratatoskranimalcreature_v40fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"835744_lyhanimeflux_delete_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"845592_c4pacitor_dv1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"862533_whiteflux1_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"862930_8stepscrearthyperflux_v24hyperdevfp8unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"864441_agflux_v10fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"866874_myhumanflux_12train_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"867256_bluepencilflux1_v021_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"869391_stoiqonewrealityfluxsd35_f1dalpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"872820_lahmysteriousflux_fluxalpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"873136_ratatoskranimalcreature_v41_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"873546_moxiefusionflux_v1328step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"874291_moxiefusionflux_v132_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"876813_moxiefusionflux_v1318step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"878315_sdvn11ghibliflux_fp8hyper_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"881836_realflux10b_10bcompactschnell_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"882554_realflux10b_10btransformer_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"883958_moxieflux1ds_v138step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"884843_agflux_schnellv10fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"885693_myhumanflux_myh11_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"886474_isenganmixflux_vb_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"894590_copaxtimeless_stylemix1fluxdevfp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"897489_stoiqoafroditefluxxl_f1dalpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"897535_copaxtimeless_stylemix1fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"905329_moxieflux1ds_flux1d8step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"905879_moxieflux1ds_flux1s8step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"907183_copaxtimeless_xplus2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"913024_moxiefusionflux_v1338step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"915279_realflux10b_10btransformerdev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"918242_jibmixflux_fp8v2electric_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"930403_8stepscrearthyperflux_v26hyperdevfp8unet_f16.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"930403_8stepscrearthyperflux_v26hyperdevfp8unet_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"931988_colossusprojectflux_v10allinonefp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"932231_moxiefusionflux_v1348step_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"940696_colossusprojectflux_v10fp16unetonly_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"943051_moxiefusionflux_v134_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"947686_fluxedupfluxnsfw_10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"949363_c4pacitor_dv11_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"951641_xueronecyantencolor_fluxv10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"954181_c4pacitor_sv11_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"954640_copaxtimeless_xplusmix1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"959302_fluxrealistic_fluxrealisticsamayv2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"962412_copaxtimeless_xplusmix1fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"966095_iniversemixsfwnsfw_flux1dnsfwfp8v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"971579_colossusprojectflux_v20allinoneexp_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"973626_iniversemixsfwnsfw_flux1dnsfwfp16v12_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"974825_artsydream_v1fp16_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"974932_artsydream_v1fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"975743_copaxtimeless_stylemix2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"978066_c4pacitor_av2alpha_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"979329_stoiqonewrealityfluxsd35_f1dalphatwo_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"980131_atomixfluxunet_v10_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"982160_copaxtimeless_xplusmix2_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"985269_moxiefusionflux_v135_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"986682_moxieflux1ds_v14_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"987485_acornisspinningflux_aisfluxdedistilled_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"988886_verusvision10b_10btransformer_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"989443_myhumanflux_myh13_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"991687_myhumanflux_myh13fp8_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"992642_pixelwave_flux1dev03_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"996001_colossusprojectflux_21dedistilledaioexp_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"agga_s_utopia__illustrious_sdxl_clip_vit_l14_f16.ckpt","file":"agga_s_utopia__illustrious_sdxl_f16.ckpt","text_encoder":"agga_s_utopia__illustrious_sdxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"aloeveras_simpmaker_3k1_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"amanatsu_illustrious_clip_vit_l14_f16.ckpt","file":"amanatsu_illustrious_f16.ckpt","text_encoder":"amanatsu_illustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"analog_v1_f16.ckpt","text_encoder":"analog_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"anillustrious_clip_vit_l14_f16.ckpt","file":"anillustrious_f16.ckpt","text_encoder":"anillustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_aesthetic_1.1_f16.ckpt","file":"anima_aesthetic_1.1_f16.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_aesthetic_1.1_i8x.ckpt","file":"anima_aesthetic_1.1_i8x.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_aesthetic_1.1_q8p.ckpt","file":"anima_aesthetic_1.1_q8p.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_base_1.0_f16.ckpt","file":"anima_base_1.0_f16.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_base_1.0_i8x.ckpt","file":"anima_base_1.0_i8x.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_base_1.0_q8p.ckpt","file":"anima_base_1.0_q8p.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_turbo_1.0_f16.ckpt","file":"anima_turbo_1.0_f16.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_turbo_1.0_i8x.ckpt","file":"anima_turbo_1.0_i8x.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"anima_turbo_1.0_q8p.ckpt","file":"anima_turbo_1.0_q8p.ckpt","text_encoder":"qwen_3_0.6b_q8p.ckpt","version":"cosmos2_5_2b"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"animagine_xl_v3.1_clip_vit_l14_f16.ckpt","file":"animagine_xl_v3.1_f16.ckpt","text_encoder":"animagine_xl_v3.1_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"animagine_xl_v3.1_clip_vit_l14_f16.ckpt","file":"animagine_xl_v3.1_q6p_q8p.ckpt","text_encoder":"animagine_xl_v3.1_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","clip_encoder":"open_clip_vit_h14_visual_proj_f16.ckpt","file":"animatelcm_svd_xt_v1.1_f16.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things curated models.json","clip_encoder":"open_clip_vit_h14_visual_proj_f16.ckpt","file":"animatelcm_svd_xt_v1.1_q6p_q8p.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"animij_clip_vit_l14_f16.ckpt","file":"animij_f16.ckpt","text_encoder":"animij_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"anisora_v2_i2v_wan_2.1_14b_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"anisora_v2_i2v_wan_2.1_14b_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"anisora_v3.1_i2v_wan_2.1_14b_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"anisora_v3.1_i2v_wan_2.1_14b_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"anisora_v3.2_i2v_wan_2.2_a14b_hne_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"anisora_v3.2_i2v_wan_2.2_a14b_hne_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"anisora_v3.2_i2v_wan_2.2_a14b_lne_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"anisora_v3.2_i2v_wan_2.2_a14b_lne_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"anything_v3_vae_f16.ckpt","file":"anything_v3_f16.ckpt","text_encoder":"anything_v3_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"arcane_v3_f16.ckpt","text_encoder":"arcane_v3_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"artofura_furry_mix_clip_vit_l14_f16.ckpt","file":"artofura_furry_mix_f16.ckpt","text_encoder":"artofura_furry_mix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"artsy_vibe_v1_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"artsy_vibe_v1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"asian_realism_by_stable_yogi_pony_clip_vit_l14_f16.ckpt","file":"asian_realism_by_stable_yogi_pony_f16.ckpt","text_encoder":"asian_realism_by_stable_yogi_pony_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"aungir_aungir_t6a4_1405004_clip_vit_l14_f16.ckpt","file":"aungir_aungir_t6a4_1405004_f16.ckpt","text_encoder":"aungir_aungir_t6a4_1405004_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"aungir_aungir_t6ao4.5_1723632_clip_vit_l14_f16.ckpt","file":"aungir_aungir_t6ao4.5_1723632_f16.ckpt","text_encoder":"aungir_aungir_t6ao4.5_1723632_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"auraflow_v0.1_q5p.ckpt","text_encoder":"pile_t5_xl_encoder_q8p.ckpt","version":"auraflow"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"auraflow_v0.1_q8p.ckpt","text_encoder":"pile_t5_xl_encoder_q8p.ckpt","version":"auraflow"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"auraflow_v0.2_q5p.ckpt","text_encoder":"pile_t5_xl_encoder_q8p.ckpt","version":"auraflow"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"auraflow_v0.2_q8p.ckpt","text_encoder":"pile_t5_xl_encoder_q8p.ckpt","version":"auraflow"},{"_origin":"Draw Things curated models.json","file":"balloonart_v1_f16.ckpt","text_encoder":"balloonart_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"big_love_clip_vit_l14_f16.ckpt","file":"big_love_f16.ckpt","text_encoder":"big_love_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"bismuth_illustrious_mix_clip_vit_l14_f16.ckpt","file":"bismuth_illustrious_mix_f16.ckpt","text_encoder":"bismuth_illustrious_mix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"blendermix_clip_vit_l14_f16.ckpt","file":"blendermix_f16.ckpt","text_encoder":"blendermix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"boleromixillustrious_clip_vit_l14_f16.ckpt","file":"boleromixillustrious_f16.ckpt","text_encoder":"boleromixillustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"candied_anime_illustriousxl_clip_vit_l14_f16.ckpt","file":"candied_anime_illustriousxl_f16.ckpt","text_encoder":"candied_anime_illustriousxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_1_hd_annealed_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_1_hd_annealed_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_1_hd_r0.1_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_1_hd_r0.1_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v38_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v38_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v39_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v39_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v40_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v40_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v41_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v41_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v42_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v42_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v43_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v43_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v44_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v44_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v45_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v45_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v46_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v46_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v47_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v47_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v48_detail_calibrated_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"chroma_v48_detail_calibrated_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"chronoedit_14b_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"chronoedit_14b_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"circusmix_clip_vit_l14_f16.ckpt","file":"circusmix_f16.ckpt","text_encoder":"circusmix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"classicanim_v1_f16.ckpt","text_encoder":"classicanim_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"colorfulxl_v6.0_clip_vit_l14_f16.ckpt","file":"colorfulxl_v6.0_f16.ckpt","text_encoder":"colorfulxl_v6.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"colorfulxl_v6.0_clip_vit_l14_f16.ckpt","file":"colorfulxl_v6.0_q6p_q8p.ckpt","text_encoder":"colorfulxl_v6.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"copax_pony_xl_clip_vit_l14_f16.ckpt","file":"copax_pony_xl_f16.ckpt","text_encoder":"copax_pony_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"counterfeit_v3.0_f16.ckpt","text_encoder":"counterfeit_v3.0_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"counterfeit_v3.0_q6p_q8p.ckpt","text_encoder":"counterfeit_v3.0_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"crow___pony_qp_clip_vit_l14_f16.ckpt","file":"crow___pony_qp_f16.ckpt","text_encoder":"crow___pony_qp_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberillustrious_cyberrealistic_clip_vit_l14_f16.ckpt","file":"cyberillustrious_cyberrealistic_f16.ckpt","text_encoder":"cyberillustrious_cyberrealistic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"cyberpunk_anime_f16.ckpt","text_encoder":"cyberpunk_anime_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","file":"cyberrealistic_f16.ckpt","text_encoder":"cyberrealistic_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"cyberrealistic_flux_v2.5_f16.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"cyberrealistic_flux_v2.5_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_pony_catalyst_clip_vit_l14_f16.ckpt","file":"cyberrealistic_pony_catalyst_f16.ckpt","text_encoder":"cyberrealistic_pony_catalyst_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_pony_semi_realistic_clip_vit_l14_f16.ckpt","file":"cyberrealistic_pony_semi_realistic_f16.ckpt","text_encoder":"cyberrealistic_pony_semi_realistic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_pony_v8.5_1478064_clip_vit_l14_f16.ckpt","file":"cyberrealistic_pony_v8.5_1478064_f16.ckpt","text_encoder":"cyberrealistic_pony_v8.5_1478064_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_pony_v8_1346181_clip_vit_l14_f16.ckpt","file":"cyberrealistic_pony_v8_1346181_f16.ckpt","text_encoder":"cyberrealistic_pony_v8_1346181_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_pony_v9.0_alt_1_1691220_clip_vit_l14_f16.ckpt","file":"cyberrealistic_pony_v9.0_alt_1_1691220_f16.ckpt","text_encoder":"cyberrealistic_pony_v9.0_alt_1_1691220_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"cyberrealistic_xl_clip_vit_l14_f16.ckpt","file":"cyberrealistic_xl_f16.ckpt","text_encoder":"cyberrealistic_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"deliberate_v2_q6p_q8p.ckpt","text_encoder":"deliberate_v2_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"devmode_v0.3_turbo_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"devmode_v0.3_turbo_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"dhxl_v1.0_clip_vit_l14_f16.ckpt","file":"dhxl_v1.0_f16.ckpt","text_encoder":"dhxl_v1.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"disney_pixar_cartoon_type_b_q6p_q8p.ckpt","text_encoder":"disney_pixar_cartoon_type_b_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"dixar_clip_vit_l14_f16.ckpt","file":"dixar_f16.ckpt","text_encoder":"dixar_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"dnd_30000_f16.ckpt","text_encoder":"dnd_30000_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"dnd_classes_and_species_f16.ckpt","text_encoder":"dnd_classes_and_species_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"dreamisoa_remix_clip_vit_l14_f16.ckpt","file":"dreamisoa_remix_f16.ckpt","text_encoder":"dreamisoa_remix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"dreamshaper_v8_f16.ckpt","text_encoder":"dreamshaper_v8_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"dreamshaper_v8_q6p_q8p.ckpt","text_encoder":"dreamshaper_v8_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"dreamshaper_xl_v2.1_turbo_clip_vit_l14_f16.ckpt","file":"dreamshaper_xl_v2.1_turbo_f16.ckpt","text_encoder":"dreamshaper_xl_v2.1_turbo_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"dreamshaper_xl_v2.1_turbo_clip_vit_l14_f16.ckpt","file":"dreamshaper_xl_v2.1_turbo_q6p_q8p.ckpt","text_encoder":"dreamshaper_xl_v2.1_turbo_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_cool_age_clip_vit_l14_f16.ckpt","file":"duchaiten_cool_age_f16.ckpt","text_encoder":"duchaiten_cool_age_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_noobai_cinematic_clip_vit_l14_f16.ckpt","file":"duchaiten_noobai_cinematic_f16.ckpt","text_encoder":"duchaiten_noobai_cinematic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_noobai_clip_vit_l14_f16.ckpt","file":"duchaiten_noobai_f16.ckpt","text_encoder":"duchaiten_noobai_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_pony_real_clip_vit_l14_f16.ckpt","file":"duchaiten_pony_real_f16.ckpt","text_encoder":"duchaiten_pony_real_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_pony_xl_no_score_v5.2_706363_clip_vit_l14_f16.ckpt","file":"duchaiten_pony_xl_no_score_v5.2_706363_f16.ckpt","text_encoder":"duchaiten_pony_xl_no_score_v5.2_706363_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"duchaiten_pony_xl_no_score_v6.0_817261_clip_vit_l14_f16.ckpt","file":"duchaiten_pony_xl_no_score_v6.0_817261_f16.ckpt","text_encoder":"duchaiten_pony_xl_no_score_v6.0_817261_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"editijon_k_pop_clip_vit_l14_f16.ckpt","file":"editijon_k_pop_f16.ckpt","text_encoder":"editijon_k_pop_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"eldenring_v3_f16.ckpt","text_encoder":"eldenring_v3_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"epicrealism_xl_clip_vit_l14_f16.ckpt","file":"epicrealism_xl_f16.ckpt","text_encoder":"epicrealism_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"eri_lumenveil_v1_illustrious_nai_clip_vit_l14_f16.ckpt","file":"eri_lumenveil_v1_illustrious_nai_f16.ckpt","text_encoder":"eri_lumenveil_v1_illustrious_nai_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_f16.ckpt","text_encoder":"ministral_3_3b_f16.ckpt","version":"ernie_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_i8x.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_q6p.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_q8p.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_turbo_f16.ckpt","text_encoder":"ministral_3_3b_f16.ckpt","version":"ernie_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_turbo_i8x.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_turbo_q6p.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"ernie_image_turbo_q8p.ckpt","text_encoder":"ministral_3_3b_q8p.ckpt","version":"ernieimage"},{"_origin":"Draw Things curated models.json","file":"f222_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"fantasm_pony_xl_clip_vit_l14_f16.ckpt","file":"fantasm_pony_xl_f16.ckpt","text_encoder":"fantasm_pony_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"five_stars_illustrious_1.0_1398525_clip_vit_l14_f16.ckpt","file":"five_stars_illustrious_1.0_1398525_f16.ckpt","text_encoder":"five_stars_illustrious_1.0_1398525_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"five_stars_illustrious_4.0_1657020_clip_vit_l14_f16.ckpt","file":"five_stars_illustrious_4.0_1657020_f16.ckpt","text_encoder":"five_stars_illustrious_4.0_1657020_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_canny_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_canny_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_depth_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_depth_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_dev_de_distill_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_dev_de_distill_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_dev_f16.ckpt","text_encoder":"t5_xxl_encoder_f16.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_fill_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_fill_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_kontext_dev_f16.ckpt","text_encoder":"t5_xxl_encoder_f16.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_kontext_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_kontext_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_krea_dev_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_krea_dev_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_schnell_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"flux_1_schnell_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_dev_f16.ckpt","text_encoder":"mistral_small_3.2_24b_instruct_2506_f16.ckpt","version":"flux2"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_dev_i8x.ckpt","text_encoder":"mistral_small_3.2_24b_instruct_2506_q8p.ckpt","version":"flux2"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_dev_q6p.ckpt","text_encoder":"mistral_small_3.2_24b_instruct_2506_q8p.ckpt","version":"flux2"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_dev_q8p.ckpt","text_encoder":"mistral_small_3.2_24b_instruct_2506_q8p.ckpt","version":"flux2"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_4b_f16.ckpt","text_encoder":"qwen_3_4b_f16.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_4b_i8x.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_4b_q6p.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_4b_q8p.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_f16.ckpt","text_encoder":"qwen_3_8b_f16.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_i8x.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_kv_f16.ckpt","text_encoder":"qwen_3_8b_f16.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_kv_i8x.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_kv_q6p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_kv_q8p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_q6p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_9b_q8p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_4b_f16.ckpt","text_encoder":"qwen_3_4b_f16.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_4b_i8x.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_4b_q6p.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_4b_q8p.ckpt","text_encoder":"qwen_3_4b_q8p.ckpt","version":"flux2_4b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_9b_f16.ckpt","text_encoder":"qwen_3_8b_f16.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_9b_i8x.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_9b_q6p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_2_klein_base_9b_q8p.ckpt","text_encoder":"qwen_3_8b_q8p.ckpt","version":"flux2_9b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_3_klein_base_i8x.ckpt","text_encoder":"qwen_3_vl_4b_instruct_i8x.ckpt","version":"flux3_5b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_3_klein_i8x.ckpt","text_encoder":"qwen_3_vl_4b_instruct_i8x.ckpt","version":"flux3_5b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_2_vae_f16.ckpt","file":"flux_3_klein_q8p.ckpt","text_encoder":"qwen_3_vl_4b_instruct_i8x.ckpt","version":"flux3_5b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"fooocus_inpaint_sd_xl_v2.6_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlbase"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"fooocus_inpaint_sd_xl_v2.6_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlbase"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"furrytoonmix_clip_vit_l14_f16.ckpt","file":"furrytoonmix_f16.ckpt","text_encoder":"furrytoonmix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"getphat_flux_reality_nsfw_v11_softcore_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","file":"ghibli_v1_f16.ckpt","text_encoder":"ghibli_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"hassanblend_v1.5.1.2_f16.ckpt","text_encoder":"hassanblend_v1.5.1.2_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_e1_1_f16.ckpt","text_encoder":"llama_3.1_8b_instruct_f16.ckpt","version":"hidream_i1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_e1_1_q5p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_e1_1_q8p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_e1_full_q5p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_e1_full_q8p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_dev_f16.ckpt","text_encoder":"llama_3.1_8b_instruct_f16.ckpt","version":"hidream_i1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_dev_i8x.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_dev_q5p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_dev_q8p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_fast_f16.ckpt","text_encoder":"llama_3.1_8b_instruct_f16.ckpt","version":"hidream_i1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_fast_i8x.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_fast_q5p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_fast_q8p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_full_f16.ckpt","text_encoder":"llama_3.1_8b_instruct_f16.ckpt","version":"hidream_i1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_full_i8x.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_full_q5p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"long_clip_vit_l14_f16.ckpt","file":"hidream_i1_full_q8p.ckpt","text_encoder":"llama_3.1_8b_instruct_q8p.ckpt","version":"hidreami1"},{"_origin":"Draw Things curated models.json","file":"hna_3dkx_1.1_f16.ckpt","text_encoder":"hna_3dkx_1.1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"homosimile_xl_pony__illustrious__noobai_clip_vit_l14_f16.ckpt","file":"homosimile_xl_pony__illustrious__noobai_f16.ckpt","text_encoder":"homosimile_xl_pony__illustrious__noobai_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"hoseki_lustrousmix_illustriousxl_clip_vit_l14_f16.ckpt","file":"hoseki_lustrousmix_illustriousxl_f16.ckpt","text_encoder":"hoseki_lustrousmix_illustriousxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"hoseki_lustrousmix_pony_xl_clip_vit_l14_f16.ckpt","file":"hoseki_lustrousmix_pony_xl_f16.ckpt","text_encoder":"hoseki_lustrousmix_pony_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"hs_ultrahd_cg_clip_vit_l14_f16.ckpt","file":"hs_ultrahd_cg_f16.ckpt","text_encoder":"hs_ultrahd_cg_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"hunyuan_video_t2v_720p_q5p_svd.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"hunyuan_video_t2v_720p_q8p.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"icatcher_cartoon_clip_vit_l14_f16.ckpt","file":"icatcher_cartoon_f16.ckpt","text_encoder":"icatcher_cartoon_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"icatcher_cartoon_clip_vit_l14_f16.ckpt","file":"icatcher_cartoon_q6p_q8p.ckpt","text_encoder":"icatcher_cartoon_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"icatcher_realistic_clip_vit_l14_f16.ckpt","file":"icatcher_realistic_f16.ckpt","text_encoder":"icatcher_realistic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"icatcher_realistic_clip_vit_l14_f16.ckpt","file":"icatcher_realistic_q6p_q8p.ckpt","text_encoder":"icatcher_realistic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"icedcoffeeil_clip_vit_l14_f16.ckpt","file":"icedcoffeeil_f16.ckpt","text_encoder":"icedcoffeeil_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_fast_i6x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_fast_i8x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_fast_q6p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_fast_q8p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_i6x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_i8x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_instant_i6x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_instant_i8x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_instant_q6p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_instant_q8p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_q6p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_2_vae_f16.ckpt","file":"ideogram_4_q8p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_q8p.ckpt","version":"ideogram_4"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"iffymix_xl_clip_vit_l14_f16.ckpt","file":"iffymix_xl_f16.ckpt","text_encoder":"iffymix_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illumiyume_xl_illustrious_clip_vit_l14_f16.ckpt","file":"illumiyume_xl_illustrious_f16.ckpt","text_encoder":"illumiyume_xl_illustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrij_clip_vit_l14_f16.ckpt","file":"illustrij_f16.ckpt","text_encoder":"illustrij_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrij_genv1_clip_vit_l14_f16.ckpt","file":"illustrij_genv1_f16.ckpt","text_encoder":"illustrij_genv1_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrij_genv1_clip_vit_l14_f16.ckpt","file":"illustrij_genv1_q6p_q8p.ckpt","text_encoder":"illustrij_genv1_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrious_black_magic_illustrious_noob_more_clip_vit_l14_f16.ckpt","file":"illustrious_black_magic_illustrious_noob_more_f16.ckpt","text_encoder":"illustrious_black_magic_illustrious_noob_more_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrious_gehenna_illustrious_checkpoint_clip_vit_l14_f16.ckpt","file":"illustrious_gehenna_illustrious_checkpoint_f16.ckpt","text_encoder":"illustrious_gehenna_illustrious_checkpoint_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrious_realism_by_klaabu_clip_vit_l14_f16.ckpt","file":"illustrious_realism_by_klaabu_f16.ckpt","text_encoder":"illustrious_realism_by_klaabu_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrious_xl_clip_vit_l14_f16.ckpt","file":"illustrious_xl_f16.ckpt","text_encoder":"illustrious_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"illustrious_xl_personal_merge_noob_v_pred0.5_test_merge_updated_clip_vit_l14_f16.ckpt","file":"illustrious_xl_personal_merge_noob_v_pred0.5_test_merge_updated_f16.ckpt","text_encoder":"illustrious_xl_personal_merge_noob_v_pred0.5_test_merge_updated_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"inbetweij___no.04_clip_vit_l14_f16.ckpt","file":"inbetweij___no.04_f16.ckpt","text_encoder":"inbetweij___no.04_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"inbetweij___no.04_clip_vit_l14_f16.ckpt","file":"inbetweij___no.04_q6p_q8p.ckpt","text_encoder":"inbetweij___no.04_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"indigo_furry_mix_xl_clip_vit_l14_f16.ckpt","file":"indigo_furry_mix_xl_f16.ckpt","text_encoder":"indigo_furry_mix_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.7_1569147_clip_vit_l14_f16.ckpt","file":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.7_1569147_f16.ckpt","text_encoder":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.7_1569147_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.8_1731573_clip_vit_l14_f16.ckpt","file":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.8_1731573_f16.ckpt","text_encoder":"indigo_void_furry_fused_xl_furry_noobai_noobai_v1.8_1731573_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"indigo_void_furry_vpred_furry_noobai_v_pred_clip_vit_l14_f16.ckpt","file":"indigo_void_furry_vpred_furry_noobai_v_pred_f16.ckpt","text_encoder":"indigo_void_furry_vpred_furry_noobai_v_pred_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"inkpunk_v2_f16.ckpt","text_encoder":"inkpunk_v2_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"instruct_pix2pix_22000_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"ionsyx_clip_vit_l14_f16.ckpt","file":"ionsyx_f16.ckpt","text_encoder":"ionsyx_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"jib_mix_pony_realistic_clip_vit_l14_f16.ckpt","file":"jib_mix_pony_realistic_f16.ckpt","text_encoder":"jib_mix_pony_realistic_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"jib_mix_realistic_xl_clip_vit_l14_f16.ckpt","file":"jib_mix_realistic_xl_f16.ckpt","text_encoder":"jib_mix_realistic_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"juggernaut_reborn_f16.ckpt","text_encoder":"juggernaut_reborn_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"juggernaut_reborn_q6p_q8p.ckpt","text_encoder":"juggernaut_reborn_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_ragnarok_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_ragnarok_f16.ckpt","text_encoder":"juggernaut_xl_ragnarok_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_ragnarok_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_ragnarok_q6p_q8p.ckpt","text_encoder":"juggernaut_xl_ragnarok_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_v9_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_v9_f16.ckpt","text_encoder":"juggernaut_xl_v9_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_v9_lightning_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_v9_lightning_f16.ckpt","text_encoder":"juggernaut_xl_v9_lightning_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_v9_lightning_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_v9_lightning_q6p_q8p.ckpt","text_encoder":"juggernaut_xl_v9_lightning_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_v9_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_v9_q6p_q8p.ckpt","text_encoder":"juggernaut_xl_v9_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_x_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_x_f16.ckpt","text_encoder":"juggernaut_xl_x_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"juggernaut_xl_x_clip_vit_l14_f16.ckpt","file":"juggernaut_xl_x_q6p_q8p.ckpt","text_encoder":"juggernaut_xl_x_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"jujumix_clip_vit_l14_f16.ckpt","file":"jujumix_f16.ckpt","text_encoder":"jujumix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"kageillustrious_illustrious_xl_clip_vit_l14_f16.ckpt","file":"kageillustrious_illustrious_xl_f16.ckpt","text_encoder":"kageillustrious_illustrious_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"kandinsky_movq_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"kandinsky_f16.ckpt","text_encoder":"xlm_roberta_f16.ckpt","version":"kandinsky21"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"kantanmix_xlillustrious_clip_vit_l14_f16.ckpt","file":"kantanmix_xlillustrious_f16.ckpt","text_encoder":"kantanmix_xlillustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"kft_requiem_fur_a_dream_illustrious_semi_real_checkpoint_clip_vit_l14_f16.ckpt","file":"kft_requiem_fur_a_dream_illustrious_semi_real_checkpoint_f16.ckpt","text_encoder":"kft_requiem_fur_a_dream_illustrious_semi_real_checkpoint_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"konanmix_noobai_xl_illustriousxl_clip_vit_l14_f16.ckpt","file":"konanmix_noobai_xl_illustriousxl_f16.ckpt","text_encoder":"konanmix_noobai_xl_illustriousxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"koronemix_illustrious_clip_vit_l14_f16.ckpt","file":"koronemix_illustrious_f16.ckpt","text_encoder":"koronemix_illustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_raw_i4x.ckpt","file":"krea_2_raw_i4x.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_raw_i8x.ckpt","file":"krea_2_raw_i8x.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_raw_q6p.ckpt","file":"krea_2_raw_q6p.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_raw_q8p.ckpt","file":"krea_2_raw_q8p.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_turbo_i4x.ckpt","file":"krea_2_turbo_i4x.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_turbo_i6x.ckpt","file":"krea_2_turbo_i6x.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_turbo_i8x.ckpt","file":"krea_2_turbo_i8x.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_turbo_q6p.ckpt","file":"krea_2_turbo_q6p.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"krea_2_turbo_q8p.ckpt","file":"krea_2_turbo_q8p.ckpt","text_encoder":"qwen_3_vl_4b_q8p.ckpt","version":"krea_2"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"kwai_kolors_1.0_f16.ckpt","text_encoder":"chatglm3_6b_q6p_q8p.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"kwai_kolors_1.0_q6p_q8p.ckpt","text_encoder":"chatglm3_6b_q6p_q8p.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"kwai_kolors_inpainting_1.0_f16.ckpt","text_encoder":"chatglm3_6b_q6p_q8p.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"kwai_kolors_inpainting_1.0_q6p_q8p.ckpt","text_encoder":"chatglm3_6b_q6p_q8p.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"like_reality_pony_by_ethanar_clip_vit_l14_f16.ckpt","file":"like_reality_pony_by_ethanar_f16.ckpt","text_encoder":"like_reality_pony_by_ethanar_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"lox_s_souls_mix_prisma__clip_vit_l14_f16.ckpt","file":"lox_s_souls_mix_prisma__f16.ckpt","text_encoder":"lox_s_souls_mix_prisma__open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_dev_f16.ckpt","file":"ltx_2.3_22b_dev_f16.ckpt","text_encoder":"gemma_3_12b_it_qat_f16.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_dev_i8x.ckpt","file":"ltx_2.3_22b_dev_i8x.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_dev_q6p.ckpt","file":"ltx_2.3_22b_dev_q6p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_dev_q8p.ckpt","file":"ltx_2.3_22b_dev_q8p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_1.1_i8x.ckpt","file":"ltx_2.3_22b_distilled_1.1_i8x.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_1.1_q6p.ckpt","file":"ltx_2.3_22b_distilled_1.1_q6p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_1.1_q8p.ckpt","file":"ltx_2.3_22b_distilled_1.1_q8p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things curated models.json","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_f16.ckpt","file":"ltx_2.3_22b_distilled_f16.ckpt","text_encoder":"gemma_3_12b_it_qat_f16.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_i8x.ckpt","file":"ltx_2.3_22b_distilled_i8x.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_q6p.ckpt","file":"ltx_2.3_22b_distilled_q6p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2.3_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2.3_22b_distilled_q8p.ckpt","file":"ltx_2.3_22b_distilled_q8p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2_3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2_19b_dev_q6p.ckpt","file":"ltx_2_19b_dev_q6p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2_19b_dev_q8p.ckpt","file":"ltx_2_19b_dev_q8p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2_19b_distilled_q6p.ckpt","file":"ltx_2_19b_distilled_q6p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"ltx_2_audio_video_vae_f16.ckpt","clip_encoder":"ltx_2_19b_distilled_q8p.ckpt","file":"ltx_2_19b_distilled_q8p.ckpt","text_encoder":"gemma_3_12b_it_qat_q8p.ckpt","version":"ltx2"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"lunargrapemix_illustrious_clip_vit_l14_f16.ckpt","file":"lunargrapemix_illustrious_f16.ckpt","text_encoder":"lunargrapemix_illustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"lvngvncnt_v2_f16.ckpt","text_encoder":"lvngvncnt_v2_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"madly_mix_ver_nightnoob_clip_vit_l14_f16.ckpt","file":"madly_mix_ver_nightnoob_f16.ckpt","text_encoder":"madly_mix_ver_nightnoob_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"majicmix_realistic_v7_f16.ckpt","text_encoder":"majicmix_realistic_v7_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"majicmix_realistic_v7_q6p_q8p.ckpt","text_encoder":"majicmix_realistic_v7_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"mdjrny_v4_f16.ckpt","text_encoder":"mdjrny_v4_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"meichidarkmix_reload_clip_vit_l14_f16.ckpt","file":"meichidarkmix_reload_f16.ckpt","text_encoder":"meichidarkmix_reload_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_fl2va_i4x.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_fl2va_i8x.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_fl2va_q6p.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_fl2va_q8p.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_ref2va_i4x.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_ref2va_i8x.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_ref2va_q6p.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things curated models.json","autoencoder":"minimax_h3_vae_f16.ckpt","file":"minimax_h3_ref2va_q8p.ckpt","text_encoder":"qwen_3_vl_32b_50_i8x.ckpt","version":"minimax_h3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"minisd_v1.4_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"miruku_clip_vit_l14_f16.ckpt","file":"miruku_f16.ckpt","text_encoder":"miruku_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"mistoon_anime_clip_vit_l14_f16.ckpt","file":"mistoon_anime_f16.ckpt","text_encoder":"mistoon_anime_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"modi_v1_f16.ckpt","text_encoder":"modi_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"mol_keun_mix_clip_vit_l14_f16.ckpt","file":"mol_keun_mix_f16.ckpt","text_encoder":"mol_keun_mix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"molcajetemix_noobil_clip_vit_l14_f16.ckpt","file":"molcajetemix_noobil_f16.ckpt","text_encoder":"molcajetemix_noobil_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nevolution_sdxl_v2_anim_1733673_clip_vit_l14_f16.ckpt","file":"nevolution_sdxl_v2_anim_1733673_f16.ckpt","text_encoder":"nevolution_sdxl_v2_anim_1733673_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nevolution_sdxl_v2_base_1645671_clip_vit_l14_f16.ckpt","file":"nevolution_sdxl_v2_base_1645671_f16.ckpt","text_encoder":"nevolution_sdxl_v2_base_1645671_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"nitro_v1_f16.ckpt","text_encoder":"nitro_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"noobai_xl_nai_xl_clip_vit_l14_f16.ckpt","file":"noobai_xl_nai_xl_f16.ckpt","text_encoder":"noobai_xl_nai_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nostramix_clip_vit_l14_f16.ckpt","file":"nostramix_f16.ckpt","text_encoder":"nostramix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_3dcg_xl_clip_vit_l14_f16.ckpt","file":"nova_3dcg_xl_f16.ckpt","text_encoder":"nova_3dcg_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_animal_xl_illustrious_v3.0_1634769_clip_vit_l14_f16.ckpt","file":"nova_animal_xl_illustrious_v3.0_1634769_f16.ckpt","text_encoder":"nova_animal_xl_illustrious_v3.0_1634769_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_animal_xl_v4.0_1028888_clip_vit_l14_f16.ckpt","file":"nova_animal_xl_v4.0_1028888_f16.ckpt","text_encoder":"nova_animal_xl_v4.0_1028888_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_anime3d_xl_clip_vit_l14_f16.ckpt","file":"nova_anime3d_xl_f16.ckpt","text_encoder":"nova_anime3d_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_anime_xl_clip_vit_l14_f16.ckpt","file":"nova_anime_xl_f16.ckpt","text_encoder":"nova_anime_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_asian_xl_clip_vit_l14_f16.ckpt","file":"nova_asian_xl_f16.ckpt","text_encoder":"nova_asian_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_cross_xl_clip_vit_l14_f16.ckpt","file":"nova_cross_xl_f16.ckpt","text_encoder":"nova_cross_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_flat_xl_clip_vit_l14_f16.ckpt","file":"nova_flat_xl_f16.ckpt","text_encoder":"nova_flat_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_furry_xl_illustrious_v6a_1625975_clip_vit_l14_f16.ckpt","file":"nova_furry_xl_illustrious_v6a_1625975_f16.ckpt","text_encoder":"nova_furry_xl_illustrious_v6a_1625975_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_furry_xl_illustrious_v6b_1626156_clip_vit_l14_f16.ckpt","file":"nova_furry_xl_illustrious_v6b_1626156_f16.ckpt","text_encoder":"nova_furry_xl_illustrious_v6b_1626156_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_furry_xl_illustrious_v7a_1759909_clip_vit_l14_f16.ckpt","file":"nova_furry_xl_illustrious_v7a_1759909_f16.ckpt","text_encoder":"nova_furry_xl_illustrious_v7a_1759909_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_furry_xl_illustrious_v7b_1760102_clip_vit_l14_f16.ckpt","file":"nova_furry_xl_illustrious_v7b_1760102_f16.ckpt","text_encoder":"nova_furry_xl_illustrious_v7b_1760102_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_orange_xl_v7.0_1525944_clip_vit_l14_f16.ckpt","file":"nova_orange_xl_v7.0_1525944_f16.ckpt","text_encoder":"nova_orange_xl_v7.0_1525944_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_orange_xl_v9.0_1701002_clip_vit_l14_f16.ckpt","file":"nova_orange_xl_v9.0_1701002_f16.ckpt","text_encoder":"nova_orange_xl_v9.0_1701002_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_reality_xl_clip_vit_l14_f16.ckpt","file":"nova_reality_xl_f16.ckpt","text_encoder":"nova_reality_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"nova_unreal_xl_clip_vit_l14_f16.ckpt","file":"nova_unreal_xl_f16.ckpt","text_encoder":"nova_unreal_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"one_for_all_pony_fantasy_dpovae_clip_vit_l14_f16.ckpt","file":"one_for_all_pony_fantasy_dpovae_f16.ckpt","text_encoder":"one_for_all_pony_fantasy_dpovae_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"oops_all_toons_illustrious_v1.0_clip_vit_l14_f16.ckpt","file":"oops_all_toons_illustrious_v1.0_f16.ckpt","text_encoder":"oops_all_toons_illustrious_v1.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"oops_all_vpred_noobai_western_2d_furry_toon_clip_vit_l14_f16.ckpt","file":"oops_all_vpred_noobai_western_2d_furry_toon_f16.ckpt","text_encoder":"oops_all_vpred_noobai_western_2d_furry_toon_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"vae_ft_mse_840000_f16.ckpt","file":"ootd_vton_full_body_1.0_f16.ckpt","text_encoder":"clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"vae_ft_mse_840000_f16.ckpt","file":"ootd_vton_upper_body_1.0_f16.ckpt","text_encoder":"clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"papercut_v1_f16.ckpt","text_encoder":"papercut_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"photonic_fusion_sdxl_clip_vit_l14_f16.ckpt","file":"photonic_fusion_sdxl_f16.ckpt","text_encoder":"photonic_fusion_sdxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pikon_realism_v2_alt_clip_vit_l14_f16.ckpt","file":"pikon_realism_v2_alt_f16.ckpt","text_encoder":"pikon_realism_v2_alt_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pikon_realism_v2_alt_clip_vit_l14_f16.ckpt","file":"pikon_realism_v2_alt_q6p_q8p.ckpt","text_encoder":"pikon_realism_v2_alt_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"pixart_sigma_xl_2_1024_ms_f16.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"pixart"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"pixart_sigma_xl_2_1024_ms_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"pixart"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"pixart_sigma_xl_2_512_ms_f16.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"pixart"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","file":"pixart_sigma_xl_2_512_ms_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"pixart"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pixelwave_10_clip_vit_l14_f16.ckpt","file":"pixelwave_10_f16.ckpt","text_encoder":"pixelwave_10_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pixelwave_10_clip_vit_l14_f16.ckpt","file":"pixelwave_10_q6p_q8p.ckpt","text_encoder":"pixelwave_10_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"pixelwave_flux_1_schnell_04_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"pixelwave_flux_1_schnell_04_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pixelwave_v9_clip_vit_l14_f16.ckpt","file":"pixelwave_v9_f16.ckpt","text_encoder":"pixelwave_v9_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pixelwave_v9_clip_vit_l14_f16.ckpt","file":"pixelwave_v9_q6p_q8p.ckpt","text_encoder":"pixelwave_v9_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"plant_milk_model_suite_flax_1331188_clip_vit_l14_f16.ckpt","file":"plant_milk_model_suite_flax_1331188_f16.ckpt","text_encoder":"plant_milk_model_suite_flax_1331188_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"plant_milk_model_suite_hemp_ii_1714314_clip_vit_l14_f16.ckpt","file":"plant_milk_model_suite_hemp_ii_1714314_f16.ckpt","text_encoder":"plant_milk_model_suite_hemp_ii_1714314_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"playground_v2.5_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"playground_v2.5_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"playground_v2_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"playground_v2_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pony_realism_v2.1_534642_clip_vit_l14_f16.ckpt","file":"pony_realism_v2.1_534642_f16.ckpt","text_encoder":"pony_realism_v2.1_534642_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"pony_realism_v2.2_914390_clip_vit_l14_f16.ckpt","file":"pony_realism_v2.2_914390_f16.ckpt","text_encoder":"pony_realism_v2.2_914390_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"praeclarus_illustriousxl_clip_vit_l14_f16.ckpt","file":"praeclarus_illustriousxl_f16.ckpt","text_encoder":"praeclarus_illustriousxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"prefect_illustrious_xl_v1.0_1379960_clip_vit_l14_f16.ckpt","file":"prefect_illustrious_xl_v1.0_1379960_f16.ckpt","text_encoder":"prefect_illustrious_xl_v1.0_1379960_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"prefect_illustrious_xl_v1.5_1731647_clip_vit_l14_f16.ckpt","file":"prefect_illustrious_xl_v1.5_1731647_f16.ckpt","text_encoder":"prefect_illustrious_xl_v1.5_1731647_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"prefect_pony_xl_clip_vit_l14_f16.ckpt","file":"prefect_pony_xl_f16.ckpt","text_encoder":"prefect_pony_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"proteus_v0.3_clip_vit_l14_f16.ckpt","file":"proteus_v0.3_f16.ckpt","text_encoder":"proteus_v0.3_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"proteus_v0.3_clip_vit_l14_f16.ckpt","file":"proteus_v0.3_q6p_q8p.ckpt","text_encoder":"proteus_v0.3_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_bf16.ckpt","text_encoder":"qwen_2.5_vl_7b_f16.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_bf16_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_bf16_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_f16.ckpt","text_encoder":"qwen_2.5_vl_7b_f16.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_1.0_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_f16.ckpt","text_encoder":"qwen_3_vl_8b_instruct_f16.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_i4x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_i8x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_q6p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_q8p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_turbo_f16.ckpt","text_encoder":"qwen_3_vl_8b_instruct_f16.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_turbo_i4x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_turbo_i8x.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_turbo_q6p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_2.1_vae_f16.ckpt","file":"qwen_image_2.1_turbo_q8p.ckpt","text_encoder":"qwen_3_vl_8b_instruct_i8x.ckpt","version":"qwen_image_2_1"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_bf16.ckpt","text_encoder":"qwen_2.5_vl_7b_f16.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_bf16_i8x.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_bf16_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_bf16_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_i8x.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","file":"qwen_image_2512_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_1.0_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_1.0_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_bf16.ckpt","text_encoder":"qwen_2.5_vl_7b_f16.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_bf16_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_bf16_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things curated models.json","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_f16.ckpt","text_encoder":"qwen_2.5_vl_7b_f16.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2509_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_bf16_i8x.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_bf16_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_bf16_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_i8x.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_vae_f16.ckpt","clip_encoder":"qwen_2.5_vl_7b_vit_f16.ckpt","file":"qwen_image_edit_2511_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_layered_vae_f16.ckpt","file":"qwen_image_layered_1.0_bf16_q6p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"qwen_image_layered_vae_f16.ckpt","file":"qwen_image_layered_1.0_bf16_q8p.ckpt","text_encoder":"qwen_2.5_vl_7b_q8p.ckpt","version":"qwen_image"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"ratatoskr_animal__creature_and_furry__clip_vit_l14_f16.ckpt","file":"ratatoskr_animal__creature_and_furry__f16.ckpt","text_encoder":"ratatoskr_animal__creature_and_furry__open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"rayflux_v3.0_aio_q5p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"rayflux_v3.0_aio_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realcartoon_xl_clip_vit_l14_f16.ckpt","file":"realcartoon_xl_f16.ckpt","text_encoder":"realcartoon_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realism_by_stable_yogi_pony_v3_vae_992946_clip_vit_l14_f16.ckpt","file":"realism_by_stable_yogi_pony_v3_vae_992946_f16.ckpt","text_encoder":"realism_by_stable_yogi_pony_v3_vae_992946_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realism_by_stable_yogi_v4.0_fp16_1422871_clip_vit_l14_f16.ckpt","file":"realism_by_stable_yogi_v4.0_fp16_1422871_f16.ckpt","text_encoder":"realism_by_stable_yogi_v4.0_fp16_1422871_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realism_sdxl_by_stable_yogi_clip_vit_l14_f16.ckpt","file":"realism_sdxl_by_stable_yogi_f16.ckpt","text_encoder":"realism_sdxl_by_stable_yogi_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realistic_blend_xl_clip_vit_l14_f16.ckpt","file":"realistic_blend_xl_f16.ckpt","text_encoder":"realistic_blend_xl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"realistic_vision_v5.1_f16.ckpt","text_encoder":"realistic_vision_v5.1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"realistic_vision_v5.1_q6p_q8p.ckpt","text_encoder":"realistic_vision_v5.1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realvisxl_v4.0_clip_vit_l14_f16.ckpt","file":"realvisxl_v4.0_f16.ckpt","text_encoder":"realvisxl_v4.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"realvisxl_v4.0_clip_vit_l14_f16.ckpt","file":"realvisxl_v4.0_q6p_q8p.ckpt","text_encoder":"realvisxl_v4.0_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"redcraft___cads_updated_may4_commercial___advertising_design_system_clip_vit_l14_f16.ckpt","file":"redcraft___cads_updated_may4_commercial___advertising_design_system_f16.ckpt","text_encoder":"redcraft___cads_updated_may4_commercial___advertising_design_system_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"redshift_768_v_f16.ckpt","text_encoder":"redshift_768_v_open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things curated models.json","file":"redshift_v1_f16.ckpt","text_encoder":"redshift_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"rev_animated_v1.22_f16.ckpt","text_encoder":"rev_animated_v1.22_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","file":"rev_animated_v1.22_q6p_q8p.ckpt","text_encoder":"rev_animated_v1.22_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"richyrichmixixl_clip_vit_l14_f16.ckpt","file":"richyrichmixixl_f16.ckpt","text_encoder":"richyrichmixixl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"rillusm___realistic_il_clip_vit_l14_f16.ckpt","file":"rillusm___realistic_il_f16.ckpt","text_encoder":"rillusm___realistic_il_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"samdoesart_v3_f16.ckpt","text_encoder":"samdoesart_v3_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"schnellmode_v3.3_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"schnellmode_v3.3_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_large_3.5_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3_large"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_large_3.5_q6p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3_large"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_large_3.5_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3_large"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_large_turbo_3.5_q6p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3_large"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_large_turbo_3.5_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3_large"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_medium_3.5_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_medium_3.5_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_medium_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3"},{"_origin":"Draw Things curated models.json","autoencoder":"sd3_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd3_medium_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sd3"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v1.4_f16.ckpt","version":"v1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v1.5_f16.ckpt","version":"v1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v1.5_inpainting_f16.ckpt","version":"v1"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.0_768_v_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.0_depth_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.0_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.0_inpainting_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.1_768_v_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","file":"sd_v2.1_f16.ckpt","text_encoder":"open_clip_vit_h14_f16.ckpt","version":"v2"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_base_0.9_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlbase"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_base_1.0_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlbase"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_base_1.0_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlbase"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_refiner_0.9_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlrefiner"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_refiner_1.0_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlrefiner"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_refiner_1.0_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxlrefiner"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_turbo_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"sd_xl_turbo_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_3b_i8x.ckpt","text_encoder":"seedvr2_3b_i8x.ckpt","version":"seedvr2_3b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_3b_q6p.ckpt","text_encoder":"seedvr2_3b_q6p.ckpt","version":"seedvr2_3b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_3b_q8p.ckpt","text_encoder":"seedvr2_3b_q8p.ckpt","version":"seedvr2_3b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_7b_i8x.ckpt","text_encoder":"seedvr2_7b_i8x.ckpt","version":"seedvr2_7b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_7b_q6p.ckpt","text_encoder":"seedvr2_7b_q6p.ckpt","version":"seedvr2_7b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"seedvr2_vae_f16.ckpt","file":"seedvr2_7b_q8p.ckpt","text_encoder":"seedvr2_7b_q8p.ckpt","version":"seedvr2_7b"},{"_origin":"Draw Things curated models.json","file":"seek_art_mega_v1_f16.ckpt","text_encoder":"seek_art_mega_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"shuttle_jaguar_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"shuttle_jaguar_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"shuttle_v3.1_aesthetic_q5p_svd.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"shuttle_v3.1_aesthetic_q8p.ckpt","text_encoder":"t5_xxl_encoder_q6p.ckpt","version":"flux1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"silvermoonmix_illustrious_evolved_clip_vit_l14_f16.ckpt","file":"silvermoonmix_illustrious_evolved_f16.ckpt","text_encoder":"silvermoonmix_illustrious_evolved_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"singlo_illustrious_clip_vit_l14_f16.ckpt","file":"singlo_illustrious_f16.ckpt","text_encoder":"singlo_illustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"skibidimix_clip_vit_l14_f16.ckpt","file":"skibidimix_f16.ckpt","text_encoder":"skibidimix_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"skyreels_v1_hunyuan_i2v_q5p_svd.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"skyreels_v1_hunyuan_i2v_q8p.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"skyreels_v1_hunyuan_t2v_q5p_svd.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"hunyuan_video_vae_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"skyreels_v1_hunyuan_t2v_q8p.ckpt","text_encoder":"llava_llama_3_8b_v1.1_q8p.ckpt","version":"hunyuan_video"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_1.3b_540p_f16.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_1.3b_540p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_14b_540p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_14b_540p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_14b_720p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"skyreels_v2_i2v_14b_720p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"skyreels_v2_t2v_14b_540p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"skyreels_v2_t2v_14b_540p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"skyreels_v2_t2v_14b_720p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"skyreels_v2_t2v_14b_720p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"smooth_mix_noobai_illustrious_pony_illustrious_v.2_1401686_clip_vit_l14_f16.ckpt","file":"smooth_mix_noobai_illustrious_pony_illustrious_v.2_1401686_f16.ckpt","text_encoder":"smooth_mix_noobai_illustrious_pony_illustrious_v.2_1401686_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"smooth_mix_noobai_illustrious_pony_illustrious_v.3_1470541_clip_vit_l14_f16.ckpt","file":"smooth_mix_noobai_illustrious_pony_illustrious_v.3_1470541_f16.ckpt","text_encoder":"smooth_mix_noobai_illustrious_pony_illustrious_v.3_1470541_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"smooth_mix_noobai_illustrious_pony_noobai_v2.0_1629718_clip_vit_l14_f16.ckpt","file":"smooth_mix_noobai_illustrious_pony_noobai_v2.0_1629718_f16.ckpt","text_encoder":"smooth_mix_noobai_illustrious_pony_noobai_v2.0_1629718_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"smooth_mix_noobai_illustrious_pony_pony_v.3_997031_clip_vit_l14_f16.ckpt","file":"smooth_mix_noobai_illustrious_pony_pony_v.3_997031_f16.ckpt","text_encoder":"smooth_mix_noobai_illustrious_pony_pony_v.3_997031_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"smooth_mix_noobai_illustrious_pony_realism_1675843_clip_vit_l14_f16.ckpt","file":"smooth_mix_noobai_illustrious_pony_realism_1675843_f16.ckpt","text_encoder":"smooth_mix_noobai_illustrious_pony_realism_1675843_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"snowpony_clip_vit_l14_f16.ckpt","file":"snowpony_f16.ckpt","text_encoder":"snowpony_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"spiderverse_v1_f16.ckpt","text_encoder":"spiderverse_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"ssd_1b_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"ssd_1b"},{"_origin":"Draw Things curated models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"clip_vit_l14_f16.ckpt","file":"ssd_1b_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"ssd_1b"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"steinillustrious_clip_vit_l14_f16.ckpt","file":"steinillustrious_f16.ckpt","text_encoder":"steinillustrious_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"supermarionation_v2_f16.ckpt","text_encoder":"supermarionation_v2_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","clip_encoder":"svd_i2v_1.0_f16.ckpt","file":"svd_i2v_1.0_f16.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things curated models.json","clip_encoder":"svd_i2v_1.0_q6p_q8p.ckpt","file":"svd_i2v_1.0_q6p_q8p.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","clip_encoder":"svd_i2v_xt_1.0_f16.ckpt","file":"svd_i2v_xt_1.0_f16.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svdi2v"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","clip_encoder":"svd_i2v_xt_1.0_q6p_q8p.ckpt","file":"svd_i2v_xt_1.0_q6p_q8p.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svdi2v"},{"_origin":"Draw Things curated models.json","clip_encoder":"svd_i2v_xt_1.1_f16.ckpt","file":"svd_i2v_xt_1.1_f16.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things curated models.json","clip_encoder":"svd_i2v_xt_1.1_q6p_q8p.ckpt","file":"svd_i2v_xt_1.1_q6p_q8p.ckpt","text_encoder":"open_clip_vit_h14_vision_model_f16.ckpt","version":"svd_i2v"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"throwing_pasta_mix_spaghetti_clip_vit_l14_f16.ckpt","file":"throwing_pasta_mix_spaghetti_f16.ckpt","text_encoder":"throwing_pasta_mix_spaghetti_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"toonify_toonify_illustrious_1495132_clip_vit_l14_f16.ckpt","file":"toonify_toonify_illustrious_1495132_f16.ckpt","text_encoder":"toonify_toonify_illustrious_1495132_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"toonify_toonify_ponydiffusionxl_410539_clip_vit_l14_f16.ckpt","file":"toonify_toonify_ponydiffusionxl_410539_f16.ckpt","text_encoder":"toonify_toonify_ponydiffusionxl_410539_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"trnlgcy_f16.ckpt","text_encoder":"trnlgcy_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","file":"tt_animerge_f16.ckpt","text_encoder":"tt_animerge_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"ultra_realistic_by_stable_yogi_pony_clip_vit_l14_f16.ckpt","file":"ultra_realistic_by_stable_yogi_pony_f16.ckpt","text_encoder":"ultra_realistic_by_stable_yogi_pony_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"umbroxponyxl_clip_vit_l14_f16.ckpt","file":"umbroxponyxl_f16.ckpt","text_encoder":"umbroxponyxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"uncanny_valley_clip_vit_l14_f16.ckpt","file":"uncanny_valley_f16.ckpt","text_encoder":"uncanny_valley_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"untitled_pony_clip_vit_l14_f16.ckpt","file":"untitled_pony_f16.ckpt","text_encoder":"untitled_pony_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"virtual_diffusion_pony_xl_2025_clip_vit_l14_f16.ckpt","file":"virtual_diffusion_pony_xl_2025_f16.ckpt","text_encoder":"virtual_diffusion_pony_xl_2025_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"vixon_s_dream_weave_clip_vit_l14_f16.ckpt","file":"vixons_dream_weave_f16.ckpt","text_encoder":"vixon_s_dream_weave_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","file":"voxelart_v1_f16.ckpt","text_encoder":"voxelart_v1_clip_vit_l14_f16.ckpt","version":"v1"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"wai_shuffle_noob_clip_vit_l14_f16.ckpt","file":"wai_shuffle_noob_f16.ckpt","text_encoder":"wai_shuffle_noob_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_1.3b_fun_inp_f16.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_1.3b_fun_inp_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_1.3b_v1.1_fun_inp_f16.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_1.3b_v1.1_fun_inp_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_1_3b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_fun_inp_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_fun_inp_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_i2v_fusionx_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_i2v_fusionx_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_2.1_14b_t2v_fusionx_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_2.1_14b_t2v_fusionx_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_v1.1_fun_inp_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_2.1_14b_v1.1_fun_inp_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.1_1.3b_480p_f16.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_1_3b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.1_1.3b_480p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_1_3b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.1_14b_720p_q5p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.1_14b_720p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.1_14b_720p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_v2.1_14b_i2v_480p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_v2.1_14b_i2v_480p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_v2.1_14b_i2v_720p_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","clip_encoder":"open_clip_xlm_roberta_large_vit_h14_f16.ckpt","file":"wan_v2.1_14b_i2v_720p_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.2_video_vae_f16.ckpt","file":"wan_v2.2_5b_ti2v_f16.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan22_5b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.2_video_vae_f16.ckpt","file":"wan_v2.2_5b_ti2v_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan22_5b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_i2v_i8x.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_i2v_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_i2v_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_t2v_i8x.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_t2v_lightning_250928_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things curated models.json","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_t2v_lightning_250928_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan_v2_1_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_t2v_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_hne_t2v_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_i2v_i8x.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_i2v_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_i2v_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_t2v_i8x.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_t2v_q6p_svd.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"wan_v2.1_video_vae_f16.ckpt","file":"wan_v2.2_a14b_lne_t2v_q8p.ckpt","text_encoder":"umt5_xxl_encoder_q8p.ckpt","version":"wan21_14b"},{"_origin":"Draw Things curated models.json","file":"wd_v1.3_f16.ckpt","version":"v1"},{"_origin":"Draw Things curated models.json","autoencoder":"wurstchen_3.0_stage_a_hq_f16.ckpt","file":"wurstchen_3.0_stage_c_f32_f16.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"wurstchen_v3_0_stage_c"},{"_origin":"Draw Things curated models.json","autoencoder":"wurstchen_3.0_stage_a_hq_f16.ckpt","file":"wurstchen_3.0_stage_c_f32_q6p_q8p.ckpt","text_encoder":"open_clip_vit_bigg14_f16.ckpt","version":"wurstchen_v3_0_stage_c"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_1.0_f16.ckpt","text_encoder":"qwen_3_vl_4b_instruct_f16.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_1.0_i8x.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_1.0_q6p.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_1.0_q8p.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things curated models.json","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_turbo_1.0_f16.ckpt","text_encoder":"qwen_3_vl_4b_instruct_f16.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_turbo_1.0_i8x.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_turbo_1.0_q6p.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things Swift ModelZoo.builtinSpecifications","autoencoder":"flux_1_vae_f16.ckpt","file":"z_image_turbo_1.0_q8p.ckpt","text_encoder":"qwen_3_vl_4b_instruct_q8p.ckpt","version":"z_image"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"zavychromaxl_clip_vit_l14_f16.ckpt","file":"zavychromaxl_f16.ckpt","text_encoder":"zavychromaxl_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"},{"_origin":"Draw Things official community uncurated_models.json","autoencoder":"sdxl_vae_v1.0_f16.ckpt","clip_encoder":"zep9_clip_vit_l14_f16.ckpt","file":"zep9_f16.ckpt","text_encoder":"zep9_open_clip_vit_bigg14_f16.ckpt","version":"sdxl_base_v0.9"}]'''
 _CT_DT_CATALOG_CONFLICTS = {}
 
+_CT_CATALOG_LOADED = False
+
+
 def _ct_load_embedded_catalog():
-    for item in json.loads(_CT_DT_CATALOG_ROWS_JSON):
+    """Lazily parse the embedded catalog on first model lookup and drop the raw JSON."""
+    global _CT_CATALOG_LOADED, _CT_DT_CATALOG_ROWS_JSON
+    if _CT_CATALOG_LOADED:
+        return
+    _CT_CATALOG_LOADED = True
+    raw = _CT_DT_CATALOG_ROWS_JSON
+    if raw is None:
+        return
+    _CT_DT_CATALOG_ROWS_JSON = None
+    for item in json.loads(raw):
         filename = item.get('file')
         version = item.get('version')
-        if not isinstance(filename,str) or not filename.lower().endswith('.ckpt') or not isinstance(version,str):
+        if not isinstance(filename, str) or not filename.lower().endswith('.ckpt') or not isinstance(version, str):
             continue
         key = filename.casefold()
         previous = DT_BUILTIN_EXACT.get(key)
         if previous is not None:
             if _ct_version_identity(previous['version']) != _ct_version_identity(version):
                 _CT_DT_CATALOG_CONFLICTS[key] = (previous['version'], version)
-            # Validated records keep their known graph dependencies.
             continue
         DT_BUILTIN_EXACT[key] = item
 
+
 def _ct_version_identity(value):
     value = str(value).casefold().replace('.', '_').replace('-', '_')
-    aliases = {'sdxlbasev0_9':'sdxl_base_v0_9','sdxl_base_v0_9':'sdxl',
-               'qwenimage':'qwen_image','zimage':'z_image','flux_1':'flux1','flux2_4b':'flux2_4b',
-               'flux2klein4b':'flux2_4b','ltx2_3':'ltx2_3'}
-    return aliases.get(value,value)
+    aliases = {
+        'sdxlbasev0_9': 'sdxl', 'sdxl_base_v0_9': 'sdxl', 'sdxlbase': 'sdxl',
+        'qwenimage': 'qwen_image', 'zimage': 'z_image', 'flux_1': 'flux1',
+        'flux2_4b': 'flux2_4b', 'flux2klein4b': 'flux2_4b', 'ltx2_3': 'ltx2_3',
+        'wan_v2_1_14b': 'wan21_14b', 'wan_v2_1_1_3b': 'wan21_1_3b',
+        'hidream_i1': 'hidreami1', 'svd_i2v': 'svdi2v', 'ernie_image': 'ernieimage',
+    }
+    return aliases.get(value, value)
 
-_ct_load_embedded_catalog()
-# --- End embedded Draw Things model catalog ---
 
-ARCH={'sdxl_base_v0.9':'sdxl','z_image':'z_image','qwen_image':'qwen_image','flux1':'flux1','flux2_4b':'flux2_4b'}
+ARCH = {
+    'sdxlbase': 'sdxl', 'sdxl_base_v0.9': 'sdxl',
+    'z_image': 'z_image', 'qwen_image': 'qwen_image',
+    'flux1': 'flux1', 'flux2_4b': 'flux2_4b',
+}
 
 class ModelResolutionError(ValueError): pass
 
@@ -4886,21 +4011,18 @@ def _ct_civitai_file_equal(dt_name, original_file):
 
 
 def _ct_civitai_queries(filename):
-    """Discover Civitai *model titles*, not nonexistent DT .ckpt source files.
-
-    Descriptor words such as NSFW often occur in DT-imported names but not
-    the published Civitai title. They are removed for *discovery* only; the
-    final match must also corroborate the VERSION and a published FILE.
-    """
-    base=_ct_civitai_source_stem(filename)
-    spaced=re.sub(r'(?<=[a-z])(?=[A-Z])',' ',base)
-    spaced=re.sub(r'[_ .-]+',' ',spaced).strip()
-    without_version=re.sub(r'\s+(?:v\d+(?:\.\d+)?|[a-z]{1,3}\d{1,2})$','',spaced,flags=re.I).strip()
-    descriptor_removed=re.sub(r'(?i)nsfw',' ',without_version)
-    descriptor_removed=re.sub(r'\s+',' ',descriptor_removed).strip()
-    choices=[spaced,without_version,spaced.split(' ')[0] if spaced else '',
-             descriptor_removed,base]
-    return list(dict.fromkeys(q for q in choices if len(_ct_civitai_compact(q))>=5))[:6]
+    """Discover Civitai *model titles*, not nonexistent DT .ckpt source files."""
+    base = _ct_civitai_source_stem(filename)
+    base_no_ver = _CT_VERSION_SUFFIX_RE.sub('', base).strip()
+    spaced = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', base)
+    spaced = _CT_SPACED_RE.sub(' ', spaced).strip()
+    without_version = _CT_SPACED_RE.sub(' ', re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', base_no_ver)).strip()
+    descriptor_removed = re.sub(r'(?i)nsfw', ' ', without_version)
+    descriptor_removed = re.sub(r'\s+', ' ', descriptor_removed).strip()
+    choices = [spaced, without_version, descriptor_removed, base]
+    if not without_version and spaced:
+        choices.append(spaced.split(' ')[0])
+    return list(dict.fromkeys(q for q in choices if len(_ct_civitai_compact(q)) >= 5))[:6]
 
 
 def _ct_civitai_descriptive_root(value):
@@ -4970,13 +4092,9 @@ def _ct_civitai_family(base):
     return None, str(base)
 
 
+@_ct_functools.lru_cache(maxsize=1)
 def _ct_civitai_ssl_context():
-    """Use validated root CAs without requiring SSL_CERT_FILE in the shell.
-
-    Python.org macOS installs may lack a configured system trust store.
-    Prefer an explicit user SSL_CERT_FILE if set; otherwise use certifi when
-    available. Keep certificate verification enabled in every case.
-    """
+    """Use validated root CAs cached once per process."""
     if _ct_os.environ.get('SSL_CERT_FILE'):
         return _ct_ssl.create_default_context()
     try:
@@ -4986,24 +4104,76 @@ def _ct_civitai_ssl_context():
     return _ct_ssl.create_default_context(cafile=certifi.where())
 
 
+_CT_CIVITAI_TLS_LOCAL = _ct_threading.local()
+
+
 def _ct_civitai_request(url):
-    """Both Civitai list search AND /models/{id} detail use this same client."""
-    request=_CT_Request(url,headers={'Accept':'application/json',
-        'User-Agent':'ComfyThings-v1.02 (Draw Things history metadata conversion)'})
-    with _ct_urlopen(request,timeout=_CT_CIVITAI_TIMEOUT,
-                     context=_ct_civitai_ssl_context()) as response:
-        if 'json' not in response.headers.get('Content-Type','').casefold():
-            raise ValueError('response content is not JSON')
-        blob=response.read(_CT_CIVITAI_MAX_REPLY+1)
-    if len(blob)>_CT_CIVITAI_MAX_REPLY:
+    """Civitai HTTPS JSON client with cached SSLContext and keep-alive connection."""
+    prefix = 'https://civitai.com'
+    if not url.startswith(prefix):
+        request = _CT_Request(url, headers={
+            'Accept': 'application/json',
+            'User-Agent': 'ComfyThings-' + CT_VERSION + ' (Draw Things history metadata conversion)',
+        })
+        with _ct_urlopen(request, timeout=_CT_CIVITAI_TIMEOUT,
+                         context=_ct_civitai_ssl_context()) as response:
+            if 'json' not in response.headers.get('Content-Type', '').casefold():
+                raise ValueError('response content is not JSON')
+            blob = response.read(_CT_CIVITAI_MAX_REPLY + 1)
+    else:
+        path = url[len(prefix):]
+        headers = {
+            'Accept': 'application/json',
+            'User-Agent': 'ComfyThings-' + CT_VERSION + ' (Draw Things history metadata conversion)',
+            'Connection': 'keep-alive',
+        }
+        blob = None
+        for attempt in range(2):
+            conn = getattr(_CT_CIVITAI_TLS_LOCAL, 'conn', None)
+            if conn is None:
+                conn = _ct_http_client.HTTPSConnection(
+                    'civitai.com', 443,
+                    timeout=_CT_CIVITAI_TIMEOUT,
+                    context=_ct_civitai_ssl_context())
+                _CT_CIVITAI_TLS_LOCAL.conn = conn
+            try:
+                conn.request('GET', path, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                ctype = response.getheader('Content-Type') or ''
+                data = response.read(_CT_CIVITAI_MAX_REPLY + 1)
+                if status >= 400:
+                    raise _CT_HTTPError(url, status, response.reason, response.headers, None)
+                if 'json' not in ctype.casefold():
+                    raise ValueError('response content is not JSON')
+                blob = data
+                break
+            except (_ct_http_client.RemoteDisconnected, _ct_http_client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _CT_CIVITAI_TLS_LOCAL.conn = None
+                if attempt == 1:
+                    raise
+            except _CT_HTTPError:
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _CT_CIVITAI_TLS_LOCAL.conn = None
+                raise
+    if blob is None or len(blob) > _CT_CIVITAI_MAX_REPLY:
         raise ValueError('Civitai response exceeds safety limit')
-    payload=json.loads(blob)
-    if not isinstance(payload,dict):
+    payload = json.loads(blob)
+    if not isinstance(payload, dict):
         raise ValueError('unrecognized Civitai JSON structure')
-    if re.fullmatch(r'https://civitai\.com/api/v1/models/\d+',url):
-        if not isinstance(payload.get('modelVersions'),list):
+    if re.fullmatch(r'https://civitai\.com/api/v1/models/\d+', url):
+        if not isinstance(payload.get('modelVersions'), list):
             raise ValueError('unrecognized Civitai model detail response')
-    elif not isinstance(payload.get('items'),list):
+    elif not isinstance(payload.get('items'), list):
         raise ValueError('unrecognized Civitai model search response')
     return payload
 
@@ -5075,9 +4245,9 @@ def _ct_civitai_lookup(filename, *, get=None, max_pages=2):
                 failures.append('HTTP %s'%err.code)
                 if err.code in (401,403,429):
                     return {'status':'error','reason':'; '.join(failures),
-                            'calls':calls,'matches':matches}
+                            'calls':calls,'matches':matches,'fatal_http':err.code}
                 break
-            except (TimeoutError,_CT_URLError,OSError,ValueError,TypeError,KeyError) as err:
+            except (_ct_http_client.HTTPException,TimeoutError,_CT_URLError,OSError,ValueError,TypeError,KeyError) as err:
                 failures.append(type(err).__name__+': '+str(err)[:120])
                 return {'status':'ambiguous' if matches else 'error',
                         'reason':'; '.join(failures),'calls':calls,'matches':matches}
@@ -5088,36 +4258,52 @@ def _ct_civitai_lookup(filename, *, get=None, max_pages=2):
                     mid=item.get('id')
                     if isinstance(mid,int) and not isinstance(mid,bool) and mid>0:
                         candidate_ids.add(mid)
+            # Short-circuit once an unambiguous exact file match is found.
+            if any(m['evidence'] == 'Exact normalized published version file' for m in matches):
+                fams = {_ct_civitai_family(m['base'])[0] or 'unmapped:' + m['base'].casefold() for m in matches}
+                if len(fams) == 1:
+                    break
             metadata=response.get('metadata') or {}
             next_cursor=metadata.get('nextCursor')
             if not next_cursor or next_cursor==cursor:break
             if page+1>=max_pages:
                 truncated=True;break
             cursor=next_cursor
+        if any(m['evidence'] == 'Exact normalized published version file' for m in matches):
+            fams = {_ct_civitai_family(m['base'])[0] or 'unmapped:' + m['base'].casefold() for m in matches}
+            if len(fams) == 1:
+                break
 
-    if failures or truncated:
-        return {'status':'ambiguous' if matches else 'error' if failures else 'unknown',
-                'reason':('search incomplete: ' if truncated else 'API problem: ')+'; '.join(failures),
+    if failures:
+        return {'status':'ambiguous' if matches else 'error',
+                'reason':'API problem: '+'; '.join(failures),
                 'calls':calls,'matches':matches}
-    if len(candidate_ids)>MAX_DETAILS:
+    if truncated and not matches:
+        return {'status':'unknown',
+                'reason':'search incomplete (truncated without exact match)',
+                'calls':calls,'matches':matches}
+    if not matches and len(candidate_ids)>MAX_DETAILS:
         return {'status':'ambiguous','reason':'Too many possible model-title matches to verify safely',
                 'calls':calls,'matches':matches}
 
-    # List results are discovery-only. Fetch complete version catalogs for
-    # candidate titles (one HTTP GET per distinct Civitai model ID).
-    for mid in sorted(candidate_ids):
-        calls+=1
-        try:
-            detail=get(_CT_CIVITAI_API+'/'+str(mid))
-            if (not isinstance(detail,dict) or detail.get('id')!=mid or
-                not isinstance(detail.get('modelVersions'),list) or
-                detail.get('type') not in (None,'Checkpoint')):
-                raise ValueError('unrecognized Civitai model detail for ID %s'%mid)
-            inspect_model(detail)
-        except _CT_HTTPError as err:
-            failures.append('Model %s HTTP %s'%(mid,err.code))
-        except (TimeoutError,_CT_URLError,OSError,ValueError,TypeError,KeyError) as err:
-            failures.append('Model %s %s: %s'%(mid,type(err).__name__,str(err)[:100]))
+    # Fetch full version catalogs only when list discovery didn't already confirm an exact match.
+    if not matches:
+        for mid in sorted(candidate_ids):
+            calls+=1
+            try:
+                detail=get(_CT_CIVITAI_API+'/'+str(mid))
+                if (not isinstance(detail,dict) or detail.get('id')!=mid or
+                    not isinstance(detail.get('modelVersions'),list) or
+                    detail.get('type') not in (None,'Checkpoint')):
+                    raise ValueError('unrecognized Civitai model detail for ID %s'%mid)
+                inspect_model(detail)
+            except _CT_HTTPError as err:
+                failures.append('Model %s HTTP %s'%(mid,err.code))
+                if err.code in (401,403,429):
+                    break
+            except (_ct_http_client.HTTPException,TimeoutError,_CT_URLError,OSError,ValueError,TypeError,KeyError) as err:
+                failures.append('Model %s %s: %s'%(mid,type(err).__name__,str(err)[:100]))
+                break
     if failures:
         return {'status':'ambiguous' if matches else 'error',
                 'reason':'Civitai model details could not be fully checked: '+'; '.join(failures),
@@ -5160,53 +4346,149 @@ def _ct_civitai_graph_spec(version, base):
     return fields
 
 
+def _ct_civitai_cache_path():
+    if _ct_sys.platform == 'darwin':
+        return _ct_Path.home() / 'Library' / 'Caches' / 'ComfyThings' / 'civitai_cache.json'
+    base = _ct_os.environ.get('XDG_CACHE_HOME')
+    if base:
+        return _ct_Path(base) / 'ComfyThings' / 'civitai_cache.json'
+    return _ct_Path.home() / '.cache' / 'ComfyThings' / 'civitai_cache.json'
+
+
 class _CTModelResolver:
-    """Run-lifetime cache: exactly one resolution per distinct DT filename."""
-    def __init__(self, get=None):
-        self.cache={}
-        self.get=get
+    """Run-lifetime + optional disk cache with offline/429 circuit breaker."""
+    def __init__(self, get=None, *, offline=False, use_disk_cache=True):
+        self.cache = {}
+        self.get = get
+        self.offline = bool(offline)
+        self._lock = _ct_threading.Lock()
+        self._circuit_open = False
+        self._circuit_reason = ''
+        self._consecutive_errors = 0
+        self._disk_dirty = False
+        self._disk_path = _ct_civitai_cache_path() if (use_disk_cache and not offline and get is None) else None
+        if self._disk_path is not None and self._disk_path.is_file():
+            try:
+                loaded = json.loads(self._disk_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    for k, v in loaded.items():
+                        if isinstance(k, str) and isinstance(v, dict) and v.get('status') == 'confirmed':
+                            self.cache[k] = v
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def save_cache(self):
+        if self._disk_path is None or not self._disk_dirty:
+            return
+        try:
+            self._disk_path.parent.mkdir(parents=True, exist_ok=True)
+            confirmed = {k: v for k, v in self.cache.items()
+                         if v.get('status') == 'confirmed' and v.get('source') == 'Civitai'}
+            fd, tmp = _ct_tempfile.mkstemp(prefix='.civitai-', suffix='.tmp', dir=str(self._disk_path.parent))
+            try:
+                with _ct_os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(confirmed, f, ensure_ascii=True, separators=(',', ':'))
+                _ct_os.replace(tmp, self._disk_path)
+                self._disk_dirty = False
+            except BaseException:
+                try:
+                    _ct_os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    def pre_resolve(self, filenames, max_workers=4):
+        """Concurrently resolve distinct unknown basenames before export."""
+        if self.offline:
+            return
+        pending = []
+        seen = set()
+        for fn in filenames:
+            basename = Path(str(fn).replace('\\', '/')).name
+            if not basename:
+                continue
+            key = basename.casefold()
+            if key in seen or key in self.cache:
+                continue
+            seen.add(key)
+            spec, _ = model_spec(basename)
+            if spec is not None or key in _CT_DT_CATALOG_CONFLICTS:
+                continue
+            pending.append(basename)
+        if len(pending) <= 1:
+            for bn in pending:
+                self.resolve(bn)
+            return
+        with _CT_ThreadPoolExecutor(max_workers=min(max_workers, len(pending))) as pool:
+            list(pool.map(self.resolve, pending))
 
     def resolve(self, filename):
-        key=str(filename).casefold()
-        if key in self.cache:return self.cache[key]
-        basename=Path(str(filename).replace('\\','/')).name
-        spec,origin=model_spec(basename)
+        basename = Path(str(filename).replace('\\', '/')).name
+        key = basename.casefold()
+        with self._lock:
+            if key in self.cache:
+                return self.cache[key]
+        spec, origin = model_spec(basename)
         if spec is not None:
-            label=_ct_dt_display_family(spec['version'])
-            result={'status':'confirmed','source':'Draw Things official catalog',
-                    'source_description':origin,'family_label':label,
-                    'spec':spec,'reason':'Exact registered native Draw Things filename'}
+            label = _ct_dt_display_family(spec['version'])
+            result = {'status': 'confirmed', 'source': 'Draw Things official catalog',
+                      'source_description': origin, 'family_label': label,
+                      'spec': spec, 'reason': 'Exact registered native Draw Things filename'}
         elif not basename:
-            result={'status':'unknown','source':'None',
-                    'family_label':'Unknown (could not identify definitively)',
-                    'spec':None,'reason':'No checkpoint name in historical generation'}
-        elif basename.casefold() in _CT_DT_CATALOG_CONFLICTS:
-            result={'status':'ambiguous','source':'Draw Things official catalog conflict',
-                    'family_label':'Unknown (could not identify definitively)',
-                    'spec':None,'reason':'Conflicting official exact family records (no Civitai override)'}
+            result = {'status': 'unknown', 'source': 'None',
+                      'family_label': 'Unknown (could not identify definitively)',
+                      'spec': None, 'reason': 'No checkpoint name in historical generation'}
+        elif key in _CT_DT_CATALOG_CONFLICTS:
+            result = {'status': 'ambiguous', 'source': 'Draw Things official catalog conflict',
+                      'family_label': 'Unknown (could not identify definitively)',
+                      'spec': None, 'reason': 'Conflicting official exact family records (no Civitai override)'}
+        elif self.offline:
+            result = {'status': 'unknown', 'source': 'Offline mode',
+                      'family_label': 'Unknown (offline mode; Civitai lookup skipped)',
+                      'spec': None, 'reason': 'Civitai lookup disabled (--offline or --dry-run)'}
         else:
-            lookup=_ct_civitai_lookup(basename,get=self.get)
-            if lookup['status']=='confirmed' and lookup.get('version'):
-                spec=_ct_civitai_graph_spec(lookup['version'],lookup['base'])
-                refs=lookup['matches']
-                first=refs[0]
-                source=('Civitai online model/version/file evidence: model %s version %s; '
-                        'baseModel=%s; original published file=%s' % (
-                            first['model_id'],first['version_id'],lookup['base'],first['file']))
-                result={'status':'confirmed','source':'Civitai','source_description':source,
-                        'family_label':lookup['label'],'spec':spec,'reason':source}
-            elif lookup['status']=='confirmed':
-                # Novel baseModel is still documented, but cannot be mapped to
-                # verified ComfyUI topology. Preserve label; never guess graph.
-                result={'status':'confirmed','source':'Civitai','source_description':
-                        'Civitai exact published version file; unrecognized baseModel='+lookup['base'],
-                        'family_label':lookup['base'],'spec':{'version':'unmapped:'+lookup['base']},
-                        'reason':'Civitai version baseModel not mapped to ComfyUI graph'}
+            with self._lock:
+                open_circuit = self._circuit_open
+                circuit_reason = self._circuit_reason
+            if open_circuit:
+                result = {'status': 'error', 'source': 'Civitai lookup',
+                          'family_label': 'Unknown (could not identify definitively)',
+                          'spec': None, 'reason': 'Civitai lookup skipped (circuit breaker): ' + circuit_reason}
             else:
-                result={'status':lookup['status'],'source':'Civitai lookup',
-                        'family_label':'Unknown (could not identify definitively)',
-                        'spec':None,'reason':lookup['reason']}
-        self.cache[key]=result
+                lookup = _ct_civitai_lookup(basename, get=self.get)
+                if lookup['status'] == 'error':
+                    with self._lock:
+                        self._consecutive_errors += 1
+                        if lookup.get('fatal_http') in (401, 403, 429) or self._consecutive_errors >= 2:
+                            self._circuit_open = True
+                            self._circuit_reason = lookup.get('reason', 'network error')
+                else:
+                    with self._lock:
+                        self._consecutive_errors = 0
+                if lookup['status'] == 'confirmed' and lookup.get('version'):
+                    spec = _ct_civitai_graph_spec(lookup['version'], lookup['base'])
+                    refs = lookup['matches']
+                    first = refs[0]
+                    source = ('Civitai online model/version/file evidence: model %s version %s; '
+                              'baseModel=%s; original published file=%s' % (
+                                  first['model_id'], first['version_id'], lookup['base'], first['file']))
+                    result = {'status': 'confirmed', 'source': 'Civitai', 'source_description': source,
+                              'family_label': lookup['label'], 'spec': spec, 'reason': source}
+                    self._disk_dirty = True
+                elif lookup['status'] == 'confirmed':
+                    result = {'status': 'confirmed', 'source': 'Civitai', 'source_description':
+                              'Civitai exact published version file; unrecognized baseModel=' + lookup['base'],
+                              'family_label': lookup['base'], 'spec': {'version': 'unmapped:' + lookup['base']},
+                              'reason': 'Civitai version baseModel not mapped to ComfyUI graph'}
+                    self._disk_dirty = True
+                else:
+                    result = {'status': lookup['status'], 'source': 'Civitai lookup',
+                              'family_label': 'Unknown (could not identify definitively)',
+                              'spec': None, 'reason': lookup['reason']}
+        with self._lock:
+            self.cache[key] = result
         return result
 
 
@@ -5252,11 +4534,8 @@ def _ct_add_family_to_note(workflow, meta, resolution):
         first['widgets_values']=[header+'\n'+str(first.get('widgets_values',[''])[0])]
 
 def model_spec(file, resolved=None):
-    """Use confirmed exact DT specification first, then supplied Civitai resolution.
-
-    The standalone exporter never downloads Draw Things registries at runtime.
-    Unrecognized models are never classified by approximate filename.
-    """
+    """Use confirmed exact DT specification first, then supplied Civitai resolution."""
+    _ct_load_embedded_catalog()
     key = Path(str(file).replace('\\','/')).name.casefold()
     if key in _CT_DT_CATALOG_CONFLICTS:
         return None, 'Conflicting official DT family specifications for exact name'
@@ -5269,14 +4548,28 @@ def model_spec(file, resolved=None):
                   'No embedded exact DT family and Civitai lookup not supplied')
 
 def generation_class(data):
-    v=data.get('v2',{})
-    if not isinstance(v,dict):return 'unparseable_generation_config'
-    if v.get('hiresFix') or data.get('hires_fix'):return 'hires_fix_needs_verified_stages'
-    if data.get('upscaler') or v.get('upscaler'):return 'upscaler_requires_source_processing_graph'
-    if float(data.get('strength',1))<1:return 'image_to_image_source_not_embedded'
-    if v.get('controls'):return 'control_source_images_not_embedded'
-    if v.get('refinerModel'):return 'refiner_requires_separate_stage'
-    if v.get('tiledDiffusion'):return 'tiled_diffusion_not_reconstructed'
+    v = data.get('v2')
+    if v is not None and not isinstance(v, dict):
+        return 'unparseable_generation_config'
+    v = v if isinstance(v, dict) else {}
+    if v.get('hiresFix') or data.get('hires_fix'):
+        return 'hires_fix_needs_verified_stages'
+    if data.get('upscaler') or v.get('upscaler'):
+        return 'upscaler_requires_source_processing_graph'
+    raw_strength = data.get('strength')
+    if raw_strength is not None and not isinstance(raw_strength, bool):
+        try:
+            s_val = float(raw_strength)
+            if math.isfinite(s_val) and s_val < 1:
+                return 'image_to_image_source_not_embedded'
+        except (TypeError, ValueError):
+            pass
+    if v.get('controls'):
+        return 'control_source_images_not_embedded'
+    if v.get('refinerModel'):
+        return 'refiner_requires_separate_stage'
+    if v.get('tiledDiffusion'):
+        return 'tiled_diffusion_not_reconstructed'
     return 'basic_text_to_image'
 
 
@@ -5285,7 +4578,7 @@ def _float(value,what,ct,lo=-1000,hi=1000):
 
 
 def _common(d,ct):
-    v=d.get('v2',{})
+    v = d.get('v2') if isinstance(d.get('v2'), dict) else {}
     m=re.fullmatch(r'(\d+)x(\d+)',str(d.get('size','')))
     if not m:raise ModelResolutionError('missing or invalid original image dimensions')
     w,h=map(int,m.groups())
@@ -5322,7 +4615,10 @@ def _source_name(spec,key):
 
 
 def _lora_chain(g,data,model,clip,family,ct,notices):
-    source_loras=data.get('v2',{}).get('loras',[])
+    v = data.get('v2') if isinstance(data.get('v2'), dict) else {}
+    source_loras = v.get('loras')
+    if source_loras is None:
+        return model, clip
     if not isinstance(source_loras,list):raise ModelResolutionError('malformed LoRA list')
     for index,row in enumerate(source_loras,1):
         if not isinstance(row,dict) or not isinstance(row.get('file'),str) or not row.get('file'):
@@ -5332,7 +4628,10 @@ def _lora_chain(g,data,model,clip,family,ct,notices):
             notices.append('%s applies to refiner; not connected to base sampler'%name);continue
         if mode not in ('base','all'):
             notices.append('%s has unresolved stage mode %r; not connected'%(name,mode));continue
-        strength=_float(row.get('weight'),'LoRA '+name,ct)
+        try:
+            strength=_float(row.get('weight'),'LoRA '+name,ct)
+        except (ConversionError, ValueError, TypeError):
+            notices.append('%s has invalid weight %r; not connected'%(name,row.get('weight')));continue
         # DT already validated this LoRA/model combination when it generated
         # the source image. Preserve the source LoRA name and weight exactly;
         # no external LoRA registry is read or needed.
@@ -5364,7 +4663,8 @@ def _encode(g,clip,text,title,y):
 
 
 def _sdxl_encode(g,clip,d,positive,y,w,h):
-    v=d.get('v2',{});text=str(d.get('c' if positive else 'uc',''))
+    v = d.get('v2') if isinstance(d.get('v2'), dict) else {}
+    text = str(d.get('c' if positive else 'uc') or '')
     # Do not presume independently-recorded positive encoder texts also
     # describe the negative branch; apply the extra fields on positive only.
     l=(v.get('clipLText') or '') if positive and v.get('separateClipL') else text
@@ -5452,7 +4752,7 @@ def build(d,spec,ct):
     d=dict(d);d['_family']=spec['version'];arch=ARCH.get(spec['version'])
     if not arch:raise ModelResolutionError('model architecture not supported')
     v,w,h,seed,steps,cfg,sampler,scheduler,batch,notices=_common(d,ct)
-    g=ct.Graph();name=str(d['model'])
+    g=ct.Graph();name=str(d.get('model') or '')
     if arch=='sdxl':
         load=_node(g,'CheckpointLoaderSimple','DT SDXL checkpoint',-830,-120,[],
                    [('MODEL','MODEL'),('CLIP','CLIP'),('VAE','VAE')],{'ckpt_name':name},[name])
@@ -5481,27 +4781,36 @@ def build(d,spec,ct):
                   {'vae_name':vae_name},[vae_name])
         model,clip=_lora_chain(g,d,model,clip,arch,ct,notices)
         if arch in ('z_image','qwen_image'):
-            shift=_float(v.get('shift'),'DT shift',ct,0,100)
-            flow=_node(g,'ModelSamplingAuraFlow','Flow sampling (recorded shift)',200,-180,
-                       [('model','MODEL')],[('MODEL','MODEL')],{'shift':shift},[shift])
-            g.connect(model,'MODEL',flow,'model');model=flow
+            raw_shift = v.get('shift') if v.get('shift') is not None else d.get('shift')
+            if raw_shift is not None:
+                shift = _float(raw_shift, 'DT shift', ct, 0, 100)
+                flow = _node(g, 'ModelSamplingAuraFlow', 'Flow sampling (recorded shift)', 200, -180,
+                             [('model', 'MODEL')], [('MODEL', 'MODEL')], {'shift': shift}, [shift])
+                g.connect(model, 'MODEL', flow, 'model'); model = flow
+            else:
+                notices.append('DT shift not recorded; ModelSamplingAuraFlow omitted')
             if v.get('resolutionDependentShift'):
                 notices.append('DT resolutionDependentShift enabled; numerical equivalence to ComfyUI fixed shift is NOT established')
-        pos=_encode(g,clip,str(d.get('c','')),'Positive Prompt',160)
+        pos=_encode(g,clip,str(d.get('c') or ''),'Positive Prompt',160)
         if arch=='flux1':
-            # Official ComfyUI FLUX.1 uses FluxGuidance conditioning plus CFG=1.
-            guidance=_float(v.get('guidanceEmbed'),'DT guidanceEmbed',ct,0,100)
-            gf=_node(g,'FluxGuidance','DT embedded guidance',500,160,
-                     [('conditioning','CONDITIONING')],[('CONDITIONING','CONDITIONING')],
-                     {'guidance':guidance},[guidance])
-            g.connect(pos,'CONDITIONING',gf,'conditioning');pos=gf
+            raw_guidance = v.get('guidanceEmbed')
+            if raw_guidance is not None:
+                guidance = _float(raw_guidance, 'DT guidanceEmbed', ct, 0, 100)
+                gf = _node(g, 'FluxGuidance', 'DT embedded guidance', 500, 160,
+                           [('conditioning', 'CONDITIONING')], [('CONDITIONING', 'CONDITIONING')],
+                           {'guidance': guidance}, [guidance])
+                g.connect(pos, 'CONDITIONING', gf, 'conditioning'); pos = gf
+            else:
+                notices.append('DT guidanceEmbed not recorded; FluxGuidance node omitted')
             if cfg!=1: notices.append('FLUX.1 KSampler CFG fixed at 1; DT CFG %.6g preserved here (not mapped directly)'%cfg)
             cfg=1.0
             if d.get('uc'):notices.append('DT negative text preserved in metadata; FLUX.1 flow uses zero-negative conditioning')
             neg=_zero_negative(g,pos)
         else:
-            neg=_encode(g,clip,str(d.get('uc','')),'Negative Prompt',450) if arch=='flux2_4b' or (d.get('uc') and not v.get('zeroNegativePrompt')) else _zero_negative(g,pos)
-            if v.get('zeroNegativePrompt') and d.get('uc'):notices.append('DT zeroNegativePrompt enabled; negative text saved in metadata but zero conditioning used')
+            use_neg_text = arch == 'flux2_4b' or (bool(d.get('uc')) and not v.get('zeroNegativePrompt'))
+            neg = _encode(g, clip, str(d.get('uc') or ''), 'Negative Prompt', 450) if use_neg_text else _zero_negative(g, pos)
+            if arch != 'flux2_4b' and v.get('zeroNegativePrompt') and d.get('uc'):
+                notices.append('DT zeroNegativePrompt enabled; negative text saved in metadata but zero conditioning used')
     if arch=='flux2_4b':
         _ct_flux2_sample_and_save(g,model,pos,neg,vae,w,h,batch,seed,steps,cfg,sampler)
         notices.append('ComfyUI native FLUX.2 Klein 4B topology: Qwen3-4B CLIPLoader(type=flux2), EmptyFlux2LatentImage, Flux2Scheduler and SamplerCustomAdvanced. Original Draw Things schedule may differ; check before running.')
@@ -5520,7 +4829,7 @@ def build(d,spec,ct):
 
 
 def one(d,ct,resolved=None):
-    filename=str(d.get('model',''))
+    filename=str(d.get('model') or '')
     spec,origin=model_spec(filename,resolved)
     state=generation_class(d)
     row={'model':filename,'source_family':None if spec is None else spec.get('version'),
@@ -5541,44 +4850,6 @@ def one(d,ct,resolved=None):
     return row,(wf,api)
 
 
-
-
-def _ct_information_only_workflow(meta, reason, family=None):
-    """One readable, comprehensive Note; complete XMP metadata is unchanged.
-
-    Previously the generic converter divided pretty-printed JSON into many
-    fragments with repeated `PARTIAL (1/8)` headings and boilerplate. The exporter
-    renders one summary + one complete, unaltered metadata JSON appendix.
-    The Note is informational: no ComfyUI sampling nodes are fabricated.
-    """
-    model = str(meta.get('model') or 'Not recorded')
-    summary = [
-        'Generation information: Original settings are preserved; no generation nodes were added.',
-        'Reason: ' + str(reason),
-        '', 'ORIGINAL GENERATION',
-        'Model: ' + model,
-        'Architecture: ' + (str(family) if family else 'Not definitively identified'),
-    ]
-    for label, field in (('Resolution','size'), ('Seed','seed'), ('Steps','steps'),
-                         ('Sampler','sampler'), ('Guidance','scale'), ('Denoising strength','strength')):
-        if meta.get(field) is not None:
-            summary.append(label + ': ' + str(meta[field]))
-    config = meta.get('v2') or {}
-    if isinstance(config, dict) and config.get('loras'):
-        summary += ['', 'LORAS']
-        for lora in config['loras']:
-            if isinstance(lora, dict):
-                summary.append('%s | weight=%s | stage=%s' % (
-                    lora.get('file','Unknown'), lora.get('weight','Not recorded'),
-                    lora.get('mode','Not recorded')))
-    summary += ['', 'POSITIVE PROMPT', str(meta.get('c') or '(empty)'),
-                '', 'NEGATIVE PROMPT', str(meta.get('uc') or '(empty)'),
-                '', 'COMPLETE ORIGINAL DRAW THINGS METADATA (JSON)',
-                'All fields are preserved verbatim in this appendix and in PNG XMP.',
-                json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False)]
-    g = Graph()
-    g.note('Generation information', '\n'.join(summary), (0,0))
-    return (*g.finish(), [str(reason)])
 
 
 _CT_CHECK_BEFORE_RUNNING = (
@@ -5669,8 +4940,11 @@ def _ct_best_effort_known(meta, dims, reason, spec):
     """Use the architecture's connected native template even if advanced
     second-stage operations cannot be replicated from source materials."""
     ct = _ct_sys.modules[__name__]
+    d = dict(meta)
+    if not re.fullmatch(r'\d+x\d+', str(d.get('size') or '')):
+        d['size'] = '%dx%d' % dims
     try:
-        wf,api,warnings=build(meta,spec,ct)
+        wf,api,warnings=build(d,spec,ct)
     except (ConversionError, ModelResolutionError, ValueError, TypeError, OverflowError) as exc:
         # Do not silently substitute an SD checkpoint for a known FLUX/Qwen/etc.
         g=Graph()
@@ -5752,13 +5026,17 @@ def _ct_add_multistage(wf, api, meta, dims):
     """
     v = meta.get('v2') if isinstance(meta.get('v2'), dict) else {}
     events = _ct_profile_operations(meta)
-    base_match = re.fullmatch(r'(\d+)x(\d+)',str(meta.get('size') or ''))
-    if not base_match:
+    base_match = re.fullmatch(r'(\d+)x(\d+)', str(meta.get('size') or ''))
+    if base_match:
+        base_w, base_h = (int(x) for x in base_match.groups())
+    elif dims and dims[0] > 0 and dims[1] > 0:
+        base_w, base_h = dims
+    else:
         return wf, api, []
-    base_w, base_h = (int(x) for x in base_match.groups())
     output_w, output_h = dims
     g = Graph()
     g.nodes, g.links, g.api = wf['nodes'], wf['links'], api
+    node_by_id = {n['id']: n for n in g.nodes}
     notices = []
     samplers = [n for n in g.nodes if n['type'] == 'KSampler']
     decoders = [n for n in g.nodes if n['type'] == 'VAEDecode']
@@ -5772,7 +5050,7 @@ def _ct_add_multistage(wf, api, meta, dims):
     vae_link = next((l for l in g.links if l[3] == decode_id and
                      final_decode['inputs'][l[4]]['name'] == 'vae'),None)
     vae_id = vae_link[1] if vae_link else None
-    vae_out = g.nodes[vae_id - 1]['outputs'][vae_link[2]]['name'] if vae_link else None
+    vae_out = node_by_id[vae_id]['outputs'][vae_link[2]]['name'] if (vae_link and vae_id in node_by_id) else None
 
     hires_enabled = v.get('hiresFix') is True or (v.get('hiresFix') is None and meta.get('hires_fix') is True)
     second_pass_recorded = bool(events is not None and {'second_pass_sampling','second_pass_image_encoded'} <= events)
@@ -5796,21 +5074,20 @@ def _ct_add_multistage(wf, api, meta, dims):
                 first_latent_link = next(l for l in g.links if l[3] == first_id
                     and first_sampler['inputs'][l[4]]['name'] == 'latent_image')
                 first_latent_id = first_latent_link[1]
-                first_latent = g.nodes[first_latent_id - 1]
+                first_latent = node_by_id[first_latent_id]
                 if first_latent['type'] not in ('EmptyLatentImage','EmptySD3LatentImage'):
                     raise ValueError('source latent type unavailable for Hires Fix')
-                first_latent['widgets_values'][:2] = [first_w,first_h]
-                g.api[str(first_latent_id)]['inputs'].update(width=first_w,height=first_h)
-
-                # Read the validated base sampler's existing model/conditioning.
+                # Validate existing sampler inputs BEFORE mutating first_latent.
                 sampler_sources={}
                 for l in g.links:
                     if l[3]==first_id:
                         key=first_sampler['inputs'][l[4]]['name']
-                        sampler_sources[key]=(l[1],g.nodes[l[1]-1]['outputs'][l[2]]['name'])
+                        sampler_sources[key]=(l[1],node_by_id[l[1]]['outputs'][l[2]]['name'])
                 for name in ('model','positive','negative'):
                     if name not in sampler_sources:
                         raise ValueError('first-pass sampler missing '+name)
+                first_latent['widgets_values'][:2] = [first_w,first_h]
+                g.api[str(first_latent_id)]['inputs'].update(width=first_w,height=first_h)
                 first_dec = _ct_role(g,g.add('VAEDecode','First-pass decode',[3000,60],
                     [('samples','LATENT'),('vae','VAE')],[('IMAGE','IMAGE')],{},[]),'first_decode')
                 g.connect(first_id,'LATENT',first_dec,'samples')
@@ -5908,7 +5185,7 @@ def _ct_architecture_graph(meta, dims, resolved=None):
                  str(item.get('identification') or ''),
                  *(str(v) for v in item.get('notes',[]))]))
         spec,_=model_spec(str(meta.get('model') or ''),resolved)
-        if spec is not None and spec.get('version') in ARCH:
+        if spec is not None and spec.get('version') in ARCH and item.get('status') != 'graph_not_built':
             wf,api,notes=_ct_best_effort_known(meta,dims,reasons,spec)
             status='architecture_graph_best_effort'
         else:
@@ -6007,7 +5284,8 @@ def _ct_one_workflow_note(workflow):
         'properties': {'Node name for S&R': 'Note'},
         'widgets_values': [body],
     }
-    assert not any(n['id'] in (ln[1], ln[3]) for n in existing for ln in workflow['links'])
+    if any(n['id'] in (ln[1], ln[3]) for n in existing for ln in workflow['links']):
+        raise ConversionError('Note node has unexpected links')
     workflow['nodes'] = ordinary + [note]
     workflow['last_node_id'] = max(n['id'] for n in workflow['nodes'])
 
@@ -6086,25 +5364,22 @@ def _ct_layout_architecture(workflow):
                     n['pos']=[int(xs[col]),int(y+offset)]
                     offset += float(n['size'][1])+58
 
-        gen=[models,loras,prompts,sampler_setup+samplers]
+        gen=[g for g in (models,loras,prompts,sampler_setup+samplers) if g]
         gx=column_x(gen,630)
         draw(gen,gx,60)
         base_bottom=60+max(height(group) for group in gen)
 
         hires_present=bool(first_decode or hires_resize or hires_encode or second_sample)
         if hires_present:
-            # First decode -> resize and encode (two vertically arranged
-            # steps) -> second sampling. The end of the previous sampler is
-            # nearby; no 1500px backwards link across the whole first row.
-            hires=[first_decode,hires_resize+hires_encode,second_sample]
+            hires=[g for g in (first_decode,hires_resize+hires_encode,second_sample) if g]
             hx=column_x(hires,max(gx[-1]-200,gx[0]+200))
             hy=base_bottom+155
             draw(hires,hx,hy)
             output_y=hy+max(height(group) for group in hires)+155
             output_x=hx[-1]-200
         else:
-            output_y=max(60,base_bottom-145)
-            output_x=gx[-1]-115
+            output_y=60
+            output_x=gx[-1]+width(gen[-1])+84
 
         if upscale or upscale_loader or post_resize:
             # A single postprocessing cluster: the upscale model loader
@@ -6224,19 +5499,21 @@ _CT_AUDIO_PCM_RATE_CHOICES = (16000, 24000, 32000, 44100, 48000, 96000)
 _CT_WAV_MAX_DATA = (1 << 32) - 256
 
 
-def _ct_audio_tensor_descriptor(conn, clip):
-    """Strictly locate and sanity-check the clip's source audio tensor.
-
-    The source clip FlatBuffer stores an audio tensor ID, *not* audio codec or
-    sampling rate. DT's tensors.dim is a 12-element little-endian int32 array;
-    the two active elements in observed LTX2.3 exports are [channels, samples].
-    Never interpret FPS as audio sampling rate.
-    """
+def _ct_audio_tensor_descriptor(conn, clip, *, load_blob=True):
+    """Strictly locate and sanity-check the clip's source audio tensor."""
     aid = clip['audio_id']
     if not aid:
         return None
-    row = conn.execute('SELECT format, datatype, dim, length(data), data FROM tensors WHERE name=?',
-                       ('audio_' + str(aid),)).fetchone()
+    if not _ct_math.isfinite(clip['fps']) or clip['fps'] <= 0:
+        raise CTError(f'clip {clip["id"]}: invalid FPS for audio rate inference')
+    if clip['count'] < 2:
+        raise CTError(f'clip {clip["id"]}: cannot determine audio sample rate from one video frame')
+    if load_blob:
+        row = conn.execute('SELECT format, datatype, dim, length(data), data FROM tensors WHERE name=?',
+                           ('audio_' + str(aid),)).fetchone()
+    else:
+        row = conn.execute('SELECT format, datatype, dim, length(data), NULL FROM tensors WHERE name=?',
+                           ('audio_' + str(aid),)).fetchone()
     if row is None:
         raise CTError(f'clip {clip["id"]} references missing audio tensor {aid}')
     format_code, dtype_code, dim, encoded_length, encoded = row
@@ -6245,109 +5522,103 @@ def _ct_audio_tensor_descriptor(conn, clip):
                       f'(format={format_code}, datatype={dtype_code}) for clip {clip["id"]}')
     if not isinstance(dim, bytes) or len(dim) != 48:
         raise CTError(f'clip {clip["id"]} has malformed audio tensor dimensions')
-    dims = _ct_struct.unpack('<12i',dim)
+    dims = _ct_struct.unpack('<12i', dim)
     channels, samples = dims[:2]
-    if any(dims[2:]) or channels not in (1,2) or not 0 < samples <= 100_000_000:
+    if any(dims[2:]) or channels not in (1, 2) or not 0 < samples <= 100_000_000:
         raise CTError(f'clip {clip["id"]} unsupported audio tensor dimensions: {dims[:4]}')
-    if not encoded or encoded_length < 16:
+    if not encoded_length or encoded_length < 16 or (load_blob and not encoded):
         raise CTError(f'clip {clip["id"]} has empty audio FPZIP data')
-    # This is a conservative WAV/RIFF size cap; no artificial audio truncation.
-    if channels*samples*4 > _CT_WAV_MAX_DATA:
+    if channels * samples * 4 > _CT_WAV_MAX_DATA:
         raise CTError(f'clip {clip["id"]} audio would exceed the WAV RIFF size limit')
-    # The clip record has playback FPS but no sample rate. Identify common rate
-    # by aligning its audio length with the timing of N generated video frames.
-    # A final 10 ms of audio padding is observed in both real DT LTX2.3 clips.
-    video_seconds = max(0., (clip['count']-1)/clip['fps'])
-    if clip['count'] < 2:
-        raise CTError(f'clip {clip["id"]}: cannot determine audio sample rate from one video frame')
+    video_seconds_minus1 = max(0., (clip['count'] - 1) / clip['fps'])
+    video_seconds_full = clip['count'] / clip['fps']
     comparisons = []
     for rate in _CT_AUDIO_PCM_RATE_CHOICES:
-        difference = abs(samples / rate - video_seconds)
-        comparisons.append((difference,rate))
+        dur = samples / rate
+        difference = min(abs(dur - video_seconds_minus1), abs(dur - video_seconds_full))
+        comparisons.append((difference, rate))
     comparisons.sort()
-    difference,rate = comparisons[0]
-    # We require a unique, close match. This is not a silent, model-agnostic
-    # 'all videos must be 48kHz' assumption.
-    if (difference > max(.025, min(.05, video_seconds*.01)) or
-        (len(comparisons) > 1 and comparisons[1][0] - difference < .02)):
+    difference, rate = comparisons[0]
+    if (difference > max(.025, min(.05, video_seconds_full * .01)) or
+            (len(comparisons) > 1 and comparisons[1][0] - difference < .02)):
         raise CTError(f'clip {clip["id"]}: sample rate not reliably recoverable '
                       f'({samples} samples, {clip["count"]} frames, {clip["fps"]} FPS)')
-    return {'id':aid,'channels':channels,'samples':samples,'rate':rate,
-            'encoded':encoded,'encoded_sha256':hashlib.sha256(encoded).hexdigest(),
-            'rate_inferred':True, 'duration_s': samples/rate}
+    return {'id': aid, 'channels': channels, 'samples': samples, 'rate': rate,
+            'encoded': encoded,
+            'encoded_sha256': hashlib.sha256(encoded).hexdigest() if encoded is not None else None,
+            'rate_inferred': True, 'duration_s': samples / rate}
 
 
 def _ct_audio_samples(desc):
     try:
-        import fpzip
-        import numpy as np
+        fpzip = _ct_fpzip()
+        np = _ct_np()
     except ImportError as exc:
         raise CTError('audio extraction requires: python3 -m pip install numpy fpzip') from exc
     try:
-        uncompressed = fpzip.decompress(desc['encoded'],order='C')
+        uncompressed = fpzip.decompress(desc['encoded'], order='C')
     except Exception as exc:
-        raise CTError('audio FPZIP decode failed: '+str(exc)) from exc
+        raise CTError('audio FPZIP decode failed: ' + str(exc)) from exc
     samples = np.asarray(uncompressed)
-    if samples.size != desc['channels']*desc['samples']:
+    non_singleton = tuple(d for d in samples.shape if d != 1)
+    expected = (desc['channels'], desc['samples'])
+    expected_ns = tuple(d for d in expected if d != 1)
+    if (samples.size != desc['channels'] * desc['samples'] or
+            non_singleton not in (expected_ns, (desc['channels'] * desc['samples'],))):
         raise CTError('audio FPZIP shape/size differs from source tensor dimensions')
-    if samples.dtype.kind != 'f' or samples.dtype.itemsize not in (4,8):
+    if samples.dtype.kind != 'f' or samples.dtype.itemsize not in (4, 8):
         raise CTError('decoded audio tensor is not floating-point')
-    samples = samples.reshape((desc['channels'],desc['samples'])).astype('<f4',copy=False)
+    samples = samples.reshape(expected).astype('<f4', copy=False)
     if not np.isfinite(samples).all():
         raise CTError('decoded audio tensor contains non-finite samples')
     return samples
 
 
 def _ct_wav_chunks(desc, channel_samples, owner):
-    """Yield a deterministic RIFF/WAVE 32-bit IEEE float stream in chunks.
-
-    The private CTID chunk proves provenance for safe resumability. Unknown
-    WAV chunks are explicitly supported by RIFF, so this remains a WAV file.
-    """
-    import numpy as np
-    from itertools import chain
-    channels,samples,rate=desc['channels'],desc['samples'],desc['rate']
-    provenance=json_text(owner).encode('utf-8')
-    if len(provenance)>64_000:
+    """Yield a deterministic RIFF/WAVE 32-bit IEEE float stream in chunks."""
+    np = _ct_np()
+    channels, samples, rate = desc['channels'], desc['samples'], desc['rate']
+    provenance = json_text(owner).encode('utf-8')
+    if len(provenance) > 64_000:
         raise CTError('oversized WAV provenance')
-    def chunk(tag,payload):
-        return tag+_ct_struct.pack('<I',len(payload))+payload+(b'\x00' if len(payload)%2 else b'')
-    fmt = chunk(b'fmt ', _ct_struct.pack('<HHIIHH',3,channels,rate,rate*channels*4,channels*4,32))
-    fact=chunk(b'fact',_ct_struct.pack('<I',samples))
-    ident=chunk(b'CTID',provenance)
-    data_len=channels*samples*4
-    header_len=12+len(fmt)+len(fact)+len(ident)+8
-    if header_len+data_len-8 >= (1<<32):
+    def chunk(tag, payload):
+        return tag + _ct_struct.pack('<I', len(payload)) + payload + (b'\x00' if len(payload) % 2 else b'')
+    # 18-byte WAVEFORMATEX fmt chunk (cbSize=0) per Microsoft spec for IEEE float.
+    fmt = chunk(b'fmt ', _ct_struct.pack('<HHIIHHH', 3, channels, rate, rate * channels * 4, channels * 4, 32, 0))
+    fact = chunk(b'fact', _ct_struct.pack('<I', samples))
+    ident = chunk(b'CTID', provenance)
+    data_len = channels * samples * 4
+    header_len = 12 + len(fmt) + len(fact) + len(ident) + 8
+    if header_len + data_len - 8 >= (1 << 32):
         raise CTError('RIFF output exceeds 4 GiB')
-    yield b'RIFF'+_ct_struct.pack('<I',header_len+data_len-8)+b'WAVE'
+    yield b'RIFF' + _ct_struct.pack('<I', header_len + data_len - 8) + b'WAVE'
     yield fmt
     yield fact
     yield ident
-    yield b'data'+_ct_struct.pack('<I',data_len)
-    for first in range(0,samples,65536):
-        last=min(samples,first+65536)
-        # shape source: [channel,frame], WAV requires frame-interleaved [frame,channel].
-        yield np.ascontiguousarray(channel_samples[:,first:last].T,dtype='<f4').tobytes(order='C')
+    yield b'data' + _ct_struct.pack('<I', data_len)
+    for first in range(0, samples, 65536):
+        last = min(samples, first + 65536)
+        yield np.ascontiguousarray(channel_samples[:, first:last].T, dtype='<f4').tobytes(order='C')
 
 
 def _ct_wav_owner(path):
     """Find CTID provenance without interpreting or loading the audio body."""
     try:
         with path.open('rb') as f:
-            head=f.read(12)
-            if len(head)!=12 or head[:4]!=b'RIFF' or head[8:]!=b'WAVE':
+            head = f.read(12)
+            if len(head) != 12 or head[:4] != b'RIFF' or head[8:] != b'WAVE':
                 return None
             while True:
-                hdr=f.read(8)
-                if len(hdr)!=8:
+                hdr = f.read(8)
+                if len(hdr) != 8:
                     return None
-                name,sz=hdr[:4],_ct_struct.unpack('<I',hdr[4:])[0]
-                if name==b'CTID' and sz<64000:
+                name, sz = hdr[:4], _ct_struct.unpack('<I', hdr[4:])[0]
+                if name == b'CTID' and sz <= 64_000:
                     return json.loads(f.read(sz).decode('utf-8'))
-                if name==b'data':
+                if name == b'data':
                     return None
-                f.seek(sz+(sz&1),1)
-    except (ValueError,TypeError,OSError,UnicodeError,json.JSONDecodeError):
+                f.seek(sz + (sz & 1), 1)
+    except (ValueError, TypeError, OSError, UnicodeError, json.JSONDecodeError):
         return None
 
 
@@ -6366,14 +5637,12 @@ def _ct_wave_matches(path, desc, audio_data, owner):
 
 
 def _ct_export_audio(conn,clip,folder,dbname,first_wall_clock_us,*,dry_run=False,no_birthtime=False):
-    """Once per clip, export/resume/repair a lossless stereo WAV safely.
-
-    Never overwrite an unrelated existing audio.wav. Writes an exclusive
-    temporary file, verifies all content, then publishes atomically.
-    """
+    """Once per clip, export/resume/repair a lossless stereo WAV safely."""
     if not clip['audio_id']:
         return 'no-audio'
-    desc=_ct_audio_tensor_descriptor(conn,clip)
+    desc = _ct_audio_tensor_descriptor(conn, clip, load_blob=not dry_run)
+    if dry_run:
+        return 'planned'
     owner={'source':'ComfyThings Draw Things clip audio', 'database_name':dbname,
            'clip_id':clip['id'],'clip_audio_tensor_id':desc['id'],
            'source_fpzip_sha256':desc['encoded_sha256'],
@@ -6382,21 +5651,21 @@ def _ct_export_audio(conn,clip,folder,dbname,first_wall_clock_us,*,dry_run=False
            'fps':clip['fps'],'frame_count':clip['count']}
     wav=folder/(folder.name+'.wav')
     legacy=folder/'audio.wav'
-    if dry_run:
-        return 'planned'
+    if wav.is_symlink():
+        raise CTError(f'clip {clip["id"]}: refusing to follow symlink WAV at {wav}')
     folder.mkdir(parents=True,exist_ok=True)
     audio_data=_ct_audio_samples(desc)
     if wav.exists() and _ct_wave_matches(wav,desc,audio_data,owner):
         if legacy != wav and legacy.is_file() and not legacy.is_symlink():
             if _ct_wave_matches(legacy,desc,audio_data,owner):
-                legacy.unlink()  # safe duplicate (same generated PCM + metadata)
+                legacy.unlink()
             else:
                 raise CTError('unrelated/changed legacy audio.wav alongside valid WAV; refusing removal')
         return 'verified'
     if legacy != wav and (legacy.exists() or legacy.is_symlink()) and not wav.exists():
         if legacy.is_symlink() or not _ct_wave_matches(legacy,desc,audio_data,owner):
             raise CTError('legacy audio.wav is unrelated or damaged; refusing migration')
-        _ct_os.link(legacy,wav)  # no overwrite; keep source until published
+        _ct_link_or_copy_exclusive(legacy, wav)
         legacy.unlink()
         return 'verified'
     if wav.exists() and _ct_wav_owner(wav)!=owner:
@@ -6406,12 +5675,26 @@ def _ct_export_audio(conn,clip,folder,dbname,first_wall_clock_us,*,dry_run=False
     fd,raw=tempfile.mkstemp(prefix='.comfythings-',suffix='.ctpart',dir=str(folder))
     tmp=_ct_Path(raw)
     try:
+        written_hash = hashlib.sha256()
+        written_size = 0
         with _ct_os.fdopen(fd,'wb') as out:
             fd=-1
             for part in _ct_wav_chunks(desc,audio_data,owner):
                 out.write(part)
+                written_hash.update(part)
+                written_size += len(part)
             out.flush();_ct_os.fsync(out.fileno())
-        if not _ct_wave_matches(tmp,desc,audio_data,owner):
+        # Verify written bytes in one sequential read pass via SHA-256.
+        verify_hash = hashlib.sha256()
+        verify_size = 0
+        with tmp.open('rb') as check:
+            while True:
+                buf = check.read(1024 * 1024)
+                if not buf:
+                    break
+                verify_hash.update(buf)
+                verify_size += len(buf)
+        if verify_size != written_size or verify_hash.digest() != written_hash.digest():
             raise CTError('generated audio WAV failed verification before publication')
         try:
             _ct_set_created_time(tmp,first_wall_clock_us,set_birthtime=(
@@ -6584,7 +5867,17 @@ def _ct_video_source_status(info, expected=None):
         if expected is None:
             return 'valid'
         target = _ct_video_source_record(expected)
-        return 'valid' if target is not None and found == target else 'mismatch'
+        if target is None:
+            return 'mismatch'
+        if found == target:
+            return 'valid'
+        # Compare invariant source fields so DB-exported and PNG-exported
+        # provenance records remain compatible across workflow upgrades.
+        invariant_keys = ('format', 'format_version', 'drawthings_xmp',
+                          'history_flatbuffer_b64', 'clip_flatbuffer_b64')
+        if all(found.get(k) == target.get(k) for k in invariant_keys):
+            return 'valid'
+        return 'mismatch'
     except (CTError, _ct_zlib.error):
         return 'invalid'
 
@@ -6626,7 +5919,10 @@ def _ct_video_metadata_from_png(png, *, return_original=False):
             raise CTError('invalid %s JSON in %s' % (key, png.name)) from exc
     original=_ct_video_metadata_payload(fields['workflow'],fields['prompt'])
     workflow,prompt=_ct_upgrade_video_workflow_metadata(info,fields['workflow'],fields['prompt'])
-    upgraded=_ct_video_metadata_payload(workflow,prompt)
+    if workflow is fields['workflow'] and prompt is fields['prompt']:
+        upgraded = dict(original)
+    else:
+        upgraded=_ct_video_metadata_payload(workflow,prompt)
     upgraded.update(_ct_video_source_from_png(info))
     if return_original:
         return upgraded, info['dims'], original
@@ -6767,31 +6063,62 @@ def _ct_video_stream_signature(info):
     return [tuple(s.get(k) for k in keys) for s in info.get('streams', [])]
 
 
-def _ct_add_workflow_metadata_args(command, fields):
-    """Write native ComfyUI keys plus compressed, checksummed source tags."""
+def _ct_ffmetadata_escape(value):
+    """Escape a value for FFmpeg ffmetadata1 format."""
+    text = str(value)
+    return (text.replace('\\', '\\\\')
+                .replace('=', '\\=')
+                .replace(';', '\\;')
+                .replace('#', '\\#')
+                .replace('\r', '')
+                .replace('\n', '\\\n'))
+
+
+def _ct_write_ffmetadata_file(directory, entries):
+    """Write key=value metadata into a private temp ffmetadata file.
+
+    Avoids OS ARG_MAX / Windows 32 KiB CreateProcess limits and prevents
+    exposing prompts or workflows in process listings.
+    """
+    fd, path_str = _ct_tempfile.mkstemp(prefix='.comfythings-meta-', suffix='.ffmeta', dir=str(directory))
+    path = _ct_Path(path_str)
+    try:
+        with _ct_os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            fd = -1
+            f.write(';FFMETADATA1\n')
+            for key, value in entries.items():
+                f.write(_ct_ffmetadata_escape(key) + '=' + _ct_ffmetadata_escape(value) + '\n')
+        return path
+    except BaseException:
+        if fd != -1:
+            try:
+                _ct_os.close(fd)
+            except OSError:
+                pass
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _ct_workflow_metadata_dict(fields):
+    out = {}
     for key in _CT_WORKFLOW_TAGS + _CT_SOURCE_TAGS:
-        if key not in fields:
-            continue
-        # Keep under conservative macOS exec argument size limits. Most graphs
-        # are far smaller; oversized graphs fail safely, before writing output.
-        if len(fields[key].encode('utf-8')) > 96_000:
-            raise CTError('video %s metadata exceeds safe FFmpeg command size' % key)
-        command += ['-metadata', key + '=' + fields[key]]
-    return command
+        if key in fields:
+            out[key] = fields[key]
+    return out
+
+
+_CT_SKIP_XATTRS = frozenset((
+    'com.apple.provenance', 'com.apple.macl', 'com.apple.decmpfs', 'security.selinux',
+))
 
 
 def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
-                            original_metadata=None):
-    """Add metadata atomically with -c copy, preserving all media streams.
-
-    Connected workflows are never overwritten. A note-only graph may be
-    upgraded only if it exactly equals the accompanying source PNG workflow
-    and the replacement is a validated connected graph.
-    """
+                            original_metadata=None, no_birthtime=False, before_info=None):
+    """Add metadata atomically with -c copy, preserving all media streams."""
     video = _ct_Path(video)
     if video.suffix.casefold() not in _CT_VIDEO_EXTENSIONS or video.is_symlink() or not video.is_file():
         raise CTError('video is missing, unsupported or is a symbolic link: ' + str(video))
-    before = _ct_ffprobe(video, probe)
+    before = before_info if before_info is not None else _ct_ffprobe(video, probe)
     if not before or not before.get('streams'):
         raise CTError('unable to inspect existing video: ' + str(video))
     source_expected = all(k in metadata for k in _CT_SOURCE_TAGS)
@@ -6805,7 +6132,10 @@ def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
                 _ct_video_metadata_check(before, original_metadata) and
                 _ct_video_contains_informational_only_workflow(before) and
                 _ct_video_metadata_has_connected_workflow(metadata)):
-            return 'existing-workflow'
+            if not (original_metadata is None and
+                    _ct_video_contains_informational_only_workflow(before) and
+                    _ct_video_metadata_has_connected_workflow(metadata)):
+                return 'existing-workflow'
     if same_workflow and (not source_expected or source_state == 'valid'):
         return 'verified'
     source_only = same_workflow and source_expected and source_state == 'absent'
@@ -6817,11 +6147,14 @@ def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
                                         suffix=video.suffix, dir=str(video.parent))
     _ct_os.close(fd)
     temp = _ct_Path(temp_name)
+    meta_file = None
     try:
+        meta_entries = _ct_workflow_metadata_dict(metadata)
+        meta_file = _ct_write_ffmetadata_file(video.parent, meta_entries)
         command = [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
-                   '-i', str(video), '-map', '0', '-map_metadata', '0',
+                   '-i', str(video.resolve()), '-f', 'ffmetadata', '-i', str(meta_file),
+                   '-map', '0', '-map_metadata', '0', '-map_metadata', '1',
                    '-map_chapters', '0', '-c', 'copy']
-        _ct_add_workflow_metadata_args(command, metadata)
         if video.suffix.casefold() in ('.mp4', '.mov'):
             command += ['-movflags', '+faststart+use_metadata_tags']
         command += ['-f', 'matroska' if video.suffix.casefold() == '.mkv'
@@ -6838,36 +6171,46 @@ def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
             raise CTError('video/audio stream structure changed; original retained')
         previous_tags = _ct_video_tags(before)
         new_tags = _ct_video_tags(after)
-        # These tags describe the container constructed by the muxer, not
-        # user or application metadata. A stream-copy remux may legitimately
-        # regenerate them even when every encoded packet is unchanged.
         muxer_tags = frozenset(('encoder', 'major_brand', 'minor_version',
                                 'compatible_brands'))
         differing = sorted(k for k, value in previous_tags.items()
                            if k not in (_CT_WORKFLOW_TAGS + _CT_SOURCE_TAGS) and k not in muxer_tags
                            and new_tags.get(k) != value)
         if differing:
-            # Report field names only; values can contain private user data.
             raise CTError('existing container metadata changed in field(s): '
                           + ', '.join(differing[:12])
                           + (' (and more)' if len(differing) > 12 else '')
                           + '; original retained')
-        # Preserve original permissions and filesystem extended attributes
-        # (including macOS Finder labels), not just the container tags.
         _ct_shutil.copystat(video, temp, follow_symlinks=False)
         if hasattr(_ct_os, 'listxattr'):
-            for attr in _ct_os.listxattr(video):
-                _ct_os.setxattr(temp, attr, _ct_os.getxattr(video, attr))
-        # Set original Finder Date Created before restoring independent mtime/atime.
-        # On macOS, inability to preserve birthtime is a hard failure: never
-        # silently replace a file with a different creation date.
-        if _ct_sys.platform == 'darwin':
+            try:
+                attrs = _ct_os.listxattr(video, follow_symlinks=False)
+            except (OSError, TypeError):
+                attrs = []
+            for attr in attrs:
+                if attr in _CT_SKIP_XATTRS:
+                    continue
+                try:
+                    val = _ct_os.getxattr(video, attr, follow_symlinks=False)
+                    _ct_os.setxattr(temp, attr, val, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno not in (getattr(_ct_errno, 'EPERM', -1),
+                                         getattr(_ct_errno, 'ENOTSUP', -1),
+                                         getattr(_ct_errno, 'EOPNOTSUPP', -1)):
+                        raise
+        if not no_birthtime and _ct_sys.platform == 'darwin':
             created_ns = getattr(original, 'st_birthtime_ns', None)
             if created_ns is None and hasattr(original, 'st_birthtime'):
                 created_ns = int(round(original.st_birthtime * 1_000_000_000))
             if created_ns is None:
                 raise CTError('cannot preserve macOS Date Created; original retained')
             _ct_set_created_time(temp, created_ns // 1000, set_birthtime=True)
+        elif not no_birthtime and _ct_os.name == 'nt':
+            try:
+                orig_times = _native_times(video)
+                _native_times(temp, orig_times)
+            except OSError:
+                pass
         _ct_os.utime(temp, ns=(original.st_atime_ns, original.st_mtime_ns))
         current = video.stat()
         if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
@@ -6876,24 +6219,23 @@ def _ct_video_remux_workflow(video, metadata, ffmpeg, probe, *, dry_run=False,
         _ct_os.replace(temp, video)
         return 'source-added' if source_only else 'workflow-upgraded' if upgraded else 'embedded'
     finally:
+        if meta_file is not None:
+            meta_file.unlink(missing_ok=True)
         temp.unlink(missing_ok=True)
 
 
 def _ct_video_workflow_candidates(video):
-    """Exact basename matches only, including the established clip directory."""
+    """Exact basename matches only; prefers *_workflow.png over frame 1."""
     stem = video.stem
-    names = (stem + '.png', stem + '_workflow.png', stem + '_000001.png')
-    places = (video.parent, video.parent / stem)
+    names = (stem + '_workflow.png', stem + '.png', stem + '_000001.png')
+    places = (video.parent / stem, video.parent)
     return [folder / name for folder in places for name in names]
 
 
 def _ct_reintegrate_existing_video_workflows(target, *, recursive=False,
-                                             dry_run=False, verbose=False):
-    """Embed workflow and preserved source records into videos or a directory.
-
-    Report successful/eligible files first, followed by every file not updated.
-    A source Draw Things database is not required and source PNGs are untouched.
-    """
+                                             dry_run=False, verbose=False,
+                                             no_birthtime=False):
+    """Embed workflow and preserved source records into videos or a directory."""
     root = _ct_Path(target)
     single_file = root.suffix.casefold() in _CT_VIDEO_EXTENSIONS and (
         root.is_file() or root.is_symlink())
@@ -6901,11 +6243,10 @@ def _ct_reintegrate_existing_video_workflows(target, *, recursive=False,
         videos = [root]
         root = root.parent
     elif root.is_dir() and not root.is_symlink():
-        # Do not descend through symlinked directories. Include symlinked video
-        # entries in the report, rather than silently omitting them.
         iterator = root.rglob('*') if recursive else root.iterdir()
         videos = sorted((f for f in iterator
-                         if f.suffix.casefold() in _CT_VIDEO_EXTENSIONS
+                         if not f.name.startswith('.comfythings-')
+                         and f.suffix.casefold() in _CT_VIDEO_EXTENSIONS
                          and (f.is_file() or f.is_symlink())),
                         key=lambda p: str(p).casefold())
     else:
@@ -7001,7 +6342,8 @@ def _ct_reintegrate_existing_video_workflows(target, *, recursive=False,
                 continue
             result = _ct_video_remux_workflow(
                 video, metadata, ffmpeg, probe, dry_run=dry_run,
-                original_metadata=original_png_metadata if already_has_workflow else None)
+                original_metadata=original_png_metadata if already_has_workflow else None,
+                no_birthtime=no_birthtime, before_info=before)
             if result in ('embedded', 'workflow-upgraded', 'source-added'):
                 updated += 1
                 if result == 'source-added':
@@ -7139,13 +6481,17 @@ def _ct_ffmpeg_tools(video_format="mp4", video_quality="default"):
             raise CTError('MP4 mode requires a working %s executable (version check failed). macOS: brew install ffmpeg (provides both tools)' % title)
     spec = _ct_video_profile(video_format, video_quality)
     required = [spec['encoder'], spec['audio']]
-    result=_ct_subprocess.run([encoder,'-hide_banner','-encoders'],
-           stdout=_ct_subprocess.PIPE,stderr=_ct_subprocess.PIPE,timeout=20)
+    try:
+        result = _ct_subprocess.run([encoder, '-hide_banner', '-encoders'],
+                                    stdout=_ct_subprocess.PIPE, stderr=_ct_subprocess.PIPE,
+                                    timeout=20, check=False)
+    except (OSError, _ct_subprocess.TimeoutExpired) as exc:
+        raise CTError('FFmpeg could not list available encoders: %s' % exc) from exc
     if result.returncode:
         raise CTError('FFmpeg could not list available encoders')
-    names=result.stdout.decode('utf-8','replace')
+    names = result.stdout.decode('utf-8', 'replace')
     for codec in required:
-        if not _ct_re.search(r'(?m)^\s*[VASFD.]{6}\s+'+_ct_re.escape(codec)+r'\s', names):
+        if not _ct_re.search(r'(?m)^\s*[VASFD.]{6}\s+' + _ct_re.escape(codec) + r'\s', names):
             raise CTError('%s output requires the FFmpeg %s encoder; macOS: brew install ffmpeg' % (video_format.upper(), codec))
     return encoder, probe
 
@@ -7154,36 +6500,38 @@ def _ct_ffprobe(path, exe=None, *, count=False):
     exe = exe or _ct_shutil.which('ffprobe')
     if not exe:
         return None
-    cmd = [exe, '-v', 'error', '-show_entries',
-           'format_tags=comment:stream=codec_type,codec_name,pix_fmt,width,height,nb_read_frames,avg_frame_rate',
-           '-show_streams', '-show_format', '-of', 'json']
+    resolved = str(_ct_Path(path).resolve())
+    cmd = [exe, '-v', 'error']
     if count:
-        cmd.insert(3, '-count_frames')
-    cmd.append(str(path))
+        cmd.append('-count_frames')
+    cmd += ['-show_streams', '-show_format', '-of', 'json', resolved]
     try:
         result = _ct_subprocess.run(cmd, stdout=_ct_subprocess.PIPE,
                                     stderr=_ct_subprocess.PIPE, timeout=1800,
                                     check=False)
-        if result.returncode or len(result.stdout) > 2_000_000:
+        if result.returncode or len(result.stdout) > 4_000_000:
             return None
         return json.loads(result.stdout.decode('utf-8'))
     except (OSError, _ct_subprocess.TimeoutExpired, ValueError, UnicodeError):
         return None
 
 
-def _ct_mp4_owner(path, probe=None):
-    info = _ct_ffprobe(path, probe)
+def _ct_mp4_owner_from_info(info):
     if not info:
         return None
     tags = info.get('format', {}).get('tags', {})
-    comment = next((v for k,v in tags.items() if k.casefold() == 'comment'), '')
+    comment = next((v for k, v in tags.items() if k.casefold() == 'comment'), '')
     if not comment.startswith('ComfyThingsMP4:'):
         return None
     try:
         owner = json.loads(comment[len('ComfyThingsMP4:'):])
-        return owner if owner.get('source') == _CT_MP4_SOURCE else None
+        return owner if isinstance(owner, dict) and owner.get('source') == _CT_MP4_SOURCE else None
     except (ValueError, TypeError, AttributeError):
         return None
+
+
+def _ct_mp4_owner(path, probe=None):
+    return _ct_mp4_owner_from_info(_ct_ffprobe(path, probe))
 
 
 def _ct_mp4_plan_fingerprint(clip, rows, index, desc):
@@ -7229,65 +6577,75 @@ def _ct_mp4_owner_equivalent(stored, expected):
     return stored == without_container
 
 
-def _ct_mp4_verify(path, owner, probe):
+def _ct_mp4_verify(path, owner, probe, *, return_info=False):
     info = _ct_ffprobe(path, probe, count=True)
-    if not info or not _ct_mp4_owner_equivalent(_ct_mp4_owner(path, probe), owner):
-        return False
-    streams = info.get('streams', [])
-    video = [s for s in streams if s.get('codec_type') == 'video']
-    audios = [s for s in streams if s.get('codec_type') == 'audio']
-    if len(video) != 1 or video[0].get('codec_name') != owner.get('codec', 'h264').split('+')[0]:
-        return False
-    if (int(video[0].get('width', -1)) != owner['mp4_width'] or
-            int(video[0].get('height', -1)) != owner['mp4_height'] or
-            int(video[0].get('nb_read_frames') or -1) != owner['frame_count']):
-        return False
-    try:
-        actual_rate = video[0].get('avg_frame_rate', '0/1')
-        from fractions import Fraction as _ct_fraction
-        if abs(float(_ct_fraction(actual_rate)) - owner['fps']) > max(.001,owner['fps']*.001):
-            return False
-    except (ValueError,ZeroDivisionError,TypeError):
-        return False
-    if owner.get('video_pixel_format') and video[0].get('pix_fmt') != owner['video_pixel_format']:
-        return False
-    if owner['audio_present']:
-        if len(audios) != 1 or audios[0].get('codec_name') != owner.get('audio_codec', 'opus' if owner.get('container') == 'webm' else 'aac'):
-            return False
-    elif audios:
-        return False
-    return True
+    ok = False
+    if info and _ct_mp4_owner_equivalent(_ct_mp4_owner_from_info(info), owner):
+        streams = info.get('streams', [])
+        video = [s for s in streams if s.get('codec_type') == 'video']
+        audios = [s for s in streams if s.get('codec_type') == 'audio']
+        if (len(video) == 1 and
+                video[0].get('codec_name') == owner.get('codec', 'h264').split('+')[0] and
+                int(video[0].get('width', -1)) == owner['mp4_width'] and
+                int(video[0].get('height', -1)) == owner['mp4_height'] and
+                int(video[0].get('nb_read_frames') or -1) == owner['frame_count']):
+            rate_ok = False
+            try:
+                from fractions import Fraction as _ct_fraction
+                actual_rate = video[0].get('avg_frame_rate', '0/0')
+                if actual_rate in ('0/0', '0/1', None, '') or owner['frame_count'] == 1:
+                    actual_rate = video[0].get('r_frame_rate', '0/0')
+                if actual_rate in ('0/0', '0/1', None, '') and owner['frame_count'] == 1:
+                    rate_ok = True
+                else:
+                    fps_val = float(_ct_fraction(actual_rate))
+                    tol = max(.001, owner['fps'] * .001)
+                    if owner.get('container') in ('mkv', 'webm'):
+                        # Matroska/WebM uses 1 ms timestamp ticks.
+                        dur = owner['frame_count'] / owner['fps']
+                        tick_tol = abs(owner['frame_count'] / max(.001, dur - .0015) - owner['fps'])
+                        tol = max(tol, tick_tol)
+                    rate_ok = abs(fps_val - owner['fps']) <= tol
+            except (ValueError, ZeroDivisionError, TypeError):
+                rate_ok = False
+            if rate_ok and (not owner.get('video_pixel_format') or video[0].get('pix_fmt') == owner['video_pixel_format']):
+                if owner['audio_present']:
+                    ok = (len(audios) == 1 and audios[0].get('codec_name') == owner.get(
+                        'audio_codec', 'opus' if owner.get('container') == 'webm' else 'aac'))
+                else:
+                    ok = not audios
+    if return_info:
+        return ok, info
+    return ok
 
 
-def _ct_mp4_existing_frames(folder, rows, clip, dbname, utc, filename_prefix='DrawThings', require_16bit=False):
-    """Return a trusted complete PNG sequence or None (then stream from DB).
-
-    Do not treat filenames alone as proof: validate each stored frame's
-    ComfyThings provenance, clip/frame index, and complete compressed pixels.
-    """
+def _ct_mp4_existing_frames(folder, rows, clip, dbname, utc, filename_prefix='DrawThings',
+                            require_16bit=False, trusted_paths=None):
+    """Return a trusted complete PNG sequence or None (then stream from DB)."""
     base = filename_prefix + '_' + _ct_dt_from_epoch_us(rows[0][0], utc).strftime('%Y%m%d_%H%M%S_%f')
-    pattern = str(folder / (base + '_%06d.png'))
+    # Escape '%' in directory/base prefix so FFmpeg image2 treats only _%06d as a specifier.
+    pattern = str(folder / (base + '_')).replace('%', '%%') + '%06d.png'
     for row in rows:
         unix_us, lineage, logical, _, _, h = row
-        path = folder / (base + '_%06d.png' % (h['index_in_a_clip']+1))
+        path = folder / (base + '_%06d.png' % (h['index_in_a_clip'] + 1))
         if not path.is_file() or path.is_symlink():
             return None
+        if trusted_paths is not None and path in trusted_paths:
+            continue
         owner = _ct_provenance_in_file(path)
-        if not owner or any((owner.get(k) != v for k,v in {
+        if not owner or any((owner.get(k) != v for k, v in {
                 'database_name': dbname, 'clip_id': clip['id'],
-                'frame_index':h['index_in_a_clip'], 'lineage':lineage,
-                'logical_time':logical, 'seed':h['seed'],
-                'wall_clock_raw':h['wall_clock']}.items())):
+                'frame_index': h['index_in_a_clip'], 'lineage': lineage,
+                'logical_time': logical, 'seed': h['seed'],
+                'wall_clock_raw': h['wall_clock']}.items())):
             return None
         if owner.get('content_type') != 'video_frame':
             return None
         if require_16bit and '16-bit' not in owner.get('image_encoding', ''):
             return None
         try:
-            # CRC/container validation is performed by the PNG parser;
-            # verify the full lossless image stream independently.
             _ct_verify_idat_stream(path, clip['width'], clip['height'],
-                                   16 if '16-bit' in owner.get('image_encoding','') else 8)
+                                   16 if '16-bit' in owner.get('image_encoding', '') else 8)
         except Exception:
             return None
     return pattern
@@ -7338,75 +6696,78 @@ def _ct_cleanup_abandoned_mp4(root):
     if videos.is_dir() and not videos.is_symlink():
         folders.extend(p for p in videos.iterdir() if p.is_dir() and not p.is_symlink())
     for folder in folders:
-        for path in folder.glob('.comfythings-mp4-*'):
-            if (path.suffix not in ('.mp4','.mov','.mkv','.webm','.wav','.progress') or
-                    path.is_symlink() or not path.is_file()):
-                continue
-            try:
-                path.unlink()
-                removed+=1
-            except OSError:
-                pass
+        for glob_pat in ('.comfythings-mp4-*', '.comfythings-workflow-*', '.comfythings-meta-*'):
+            for path in folder.glob(glob_pat):
+                if (path.suffix not in ('.mp4', '.mov', '.mkv', '.webm', '.wav', '.progress', '.ffmeta') or
+                        path.is_symlink() or not path.is_file()):
+                    continue
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
     return removed
 
 
-def _ct_choose_root_mp4_path(root, stem, dbname, clip_id, claimed, *, video_format="mp4", encoding_profile=None):
-    """Stable, provenance-aware MP4 name in the ROOT export directory.
-
-    Prevent accidental overwrite when an unrelated MP4 shares the same DT
-    timestamp. When a previous export claimed a suffixed name, reuse it.
-    No directories are created by this function.
-    """
-    import re as _root_re
-    existing=[]
+def _ct_choose_root_mp4_path(root, stem, dbname, clip_id, claimed, *,
+                             video_format="mp4", encoding_profile=None, probe=None):
+    """Stable, provenance-aware video name in the export directory."""
+    existing = []
     if root.is_dir():
-        for candidate in root.glob(stem+'*.'+video_format):
-            tail=candidate.stem[len(stem):]
-            if tail and not _root_re.fullmatch(r'_[1-9]\d*',tail):
+        for candidate in root.glob(stem + '*.' + video_format):
+            tail = candidate.stem[len(stem):]
+            if tail and not _CT_SUFFIX_INDEX_RE.fullmatch(tail):
                 continue
             if candidate in claimed or candidate.is_symlink() or not candidate.is_file():
                 continue
-            owner=_ct_mp4_owner(candidate)
-            if (owner and owner.get('database_name')==dbname and owner.get('clip_id')==clip_id
+            owner = _ct_mp4_owner(candidate, probe)
+            if (owner and owner.get('database_name') == dbname and owner.get('clip_id') == clip_id
                     and (encoding_profile is None or owner.get('encoding_profile') == encoding_profile)):
-                existing.append((0 if not tail else int(tail[1:]),candidate))
+                existing.append((0 if not tail else int(tail[1:]), candidate))
     if existing:
-        path=min(existing)[1]
+        path = min(existing)[1]
         claimed.add(path)
         return path
     for n in range(1000000):
-        candidate=root/(stem+('' if n==0 else '_'+str(n))+'.'+video_format)
+        candidate = root / (stem + ('' if n == 0 else '_' + str(n)) + '.' + video_format)
         if candidate in claimed or candidate.exists() or candidate.is_symlink():
             continue
         claimed.add(candidate)
         return candidate
-    raise CTError('too many MP4 filename collisions for '+stem)
+    raise CTError('too many MP4 filename collisions for ' + stem)
 
 
 def _ct_mp4_decode_ok(ffmpeg, path):
     """Decode the complete media streams instead of trusting header metadata."""
-    check=_ct_subprocess.run([ffmpeg,'-v','error','-xerror','-i',str(path),
-                              '-f','null','-'],stdout=_ct_subprocess.DEVNULL,
-                             stderr=_ct_subprocess.PIPE,timeout=3600)
-    return check.returncode == 0
+    try:
+        check = _ct_subprocess.run(
+            [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-xerror',
+             '-i', str(_ct_Path(path).resolve()), '-f', 'null', '-'],
+            stdout=_ct_subprocess.DEVNULL, stderr=_ct_subprocess.DEVNULL,
+            timeout=3600, check=False)
+        return check.returncode == 0
+    except (OSError, _ct_subprocess.TimeoutExpired):
+        return False
 
 
-def _ct_mp4_rgb24(pixels):
-    import numpy as np
+def _ct_mp4_rgb24(pixels, *, assume_finite=False):
+    np = _ct_np()
     rgb = np.asarray(pixels, dtype=np.float32)
-    if rgb.ndim != 3 or rgb.shape[-1] != 3 or not np.isfinite(rgb).all():
+    if rgb.ndim != 3 or rgb.shape[-1] != 3 or (not assume_finite and not np.isfinite(rgb).all()):
         raise CTError('invalid RGB tensor for MP4')
-    return np.rint((np.clip(rgb, -1, 1).astype(np.float64)*0.5+0.5)*255).astype('u1').tobytes()
+    return np.rint((np.clip(rgb, -1.0, 1.0).astype(np.float64) * 0.5 + 0.5) * 255.0).astype('u1').tobytes()
 
 
-def _ct_mp4_rgb48_rows(pixels):
-    """Stream PNG-equivalent RGB16 little-endian rows without another lossy stage."""
-    import numpy as np
-    rgb=np.asarray(pixels,dtype=np.float32)
-    if rgb.ndim != 3 or rgb.shape[-1] != 3 or not np.isfinite(rgb).all():
+def _ct_mp4_rgb48_rows(pixels, *, assume_finite=False):
+    """Stream PNG-equivalent RGB16 little-endian bands without another lossy stage."""
+    np = _ct_np()
+    rgb = np.asarray(pixels, dtype=np.float32)
+    if rgb.ndim != 3 or rgb.shape[-1] != 3 or (not assume_finite and not np.isfinite(rgb).all()):
         raise CTError('invalid RGB tensor for 16-bit video')
-    for row in rgb:
-        yield np.rint((np.clip(row,-1,1).astype(np.float64)*0.5+0.5)*65535).astype('<u2').tobytes()
+    height = rgb.shape[0]
+    for y0 in range(0, height, 64):
+        band = rgb[y0:min(y0 + 64, height)]
+        yield np.rint((np.clip(band, -1.0, 1.0).astype(np.float64) * 0.5 + 0.5) * 65535.0).astype('<u2').tobytes()
 
 
 def _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, png_pattern,
@@ -7414,216 +6775,243 @@ def _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, png_pattern,
                            workflow_metadata=None):
     """Encode from existing PNGs or pipe decoded DB RGB frames to stdin.
 
-    stderr goes to a temporary handle, never PIPE, preventing a stalled
-    encoder from deadlocking when output warnings exceed OS pipe capacity.
+    Metadata is supplied via a private ffmetadata file to avoid OS ARG_MAX /
+    Windows 32 KiB limits and process-listing exposure.
     """
     fps = format(clip['fps'], '.12g')
-    width,height=clip['width'],clip['height']
-    spec=_ct_video_profile(video_format, video_quality)
-    cmd=[ffmpeg,'-hide_banner','-nostdin','-loglevel','error','-y']
+    width, height = clip['width'], clip['height']
+    spec = _ct_video_profile(video_format, video_quality)
+    meta_file = None
+    cmd = [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-y']
     if png_pattern:
-        cmd+=['-framerate',fps,'-start_number','1','-i',png_pattern]
+        cmd += ['-framerate', fps, '-start_number', '1', '-i', png_pattern]
     else:
-        cmd+=['-f','rawvideo','-pixel_format','rgb48le' if spec['input_bits']==16 else 'rgb24',
-              '-video_size',f'{width}x{height}', '-framerate',fps,'-i','pipe:0']
+        cmd += ['-f', 'rawvideo', '-pixel_format', 'rgb48le' if spec['input_bits'] == 16 else 'rgb24',
+                '-video_size', f'{width}x{height}', '-framerate', fps, '-i', 'pipe:0']
+    next_input = 1
+    audio_input = None
     if audio_path:
-        cmd+=['-i',str(audio_path)]
-    cmd+=['-map','0:v:0']
-    if audio_path:
-        cmd+=['-map','1:a:0']
-    cmd+=['-frames:v',str(clip['count']),'-c:v',spec['encoder']]
-    if video_quality == 'default' and video_format == 'webm':
-        cmd+=['-deadline','good','-cpu-used','3','-crf','28','-b:v','0']
-    elif video_quality == 'lossless':
-        cmd+=['-level','3','-slicecrc','1']
-    else:
-        cmd+=['-preset','medium','-crf',spec['crf']]
-    cmd+=['-pix_fmt',spec['pixel']]
-    if spec['padded']:
-        cmd+=['-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2']
-    if audio_path:
-        cmd+=['-c:a',spec['audio']]
-        if video_quality != 'lossless':
-            cmd+=['-b:a','192k']
-        cmd+=['-af','apad','-t',format(clip['count']/clip['fps'],'.12g')]
-    else:
-        cmd+=['-an']
-    cmd+=['-metadata','comment=ComfyThingsMP4:'+json_text(owner)]
+        cmd += ['-i', str(_ct_Path(audio_path).resolve())]
+        audio_input = next_input
+        next_input += 1
+    meta_entries = {'comment': 'ComfyThingsMP4:' + json_text(owner)}
     if workflow_metadata is not None:
-        _ct_add_workflow_metadata_args(cmd, workflow_metadata)
-    if video_format in ('mp4','mov'):
-        cmd+=['-movflags','+faststart+use_metadata_tags']
-    cmd+=['-f','matroska' if video_format=='mkv' else video_format,str(temp)]
-    # FFmpeg's machine-readable progress is written to a short-lived file
-    # so neither stdout nor stderr can fill up and deadlock the exporter.
+        meta_entries.update(_ct_workflow_metadata_dict(workflow_metadata))
+    meta_file = _ct_write_ffmetadata_file(temp.parent, meta_entries)
+    cmd += ['-f', 'ffmetadata', '-i', str(meta_file)]
+    meta_input = next_input
+    cmd += ['-map', '0:v:0']
+    if audio_input is not None:
+        cmd += ['-map', f'{audio_input}:a:0']
+    cmd += ['-map_metadata', str(meta_input)]
+    cmd += ['-frames:v', str(clip['count']), '-c:v', spec['encoder']]
+    if video_quality == 'default' and video_format == 'webm':
+        cmd += ['-deadline', 'good', '-cpu-used', '3', '-crf', '28', '-b:v', '0']
+    elif video_quality == 'lossless':
+        cmd += ['-level', '3', '-slicecrc', '1']
+    else:
+        cmd += ['-preset', 'medium', '-crf', spec['crf']]
+    cmd += ['-pix_fmt', spec['pixel']]
+    if spec['padded']:
+        cmd += ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2']
+    if audio_input is not None:
+        cmd += ['-c:a', spec['audio']]
+        if video_quality != 'lossless':
+            cmd += ['-b:a', '192k']
+        # Scope duration trimming strictly to the audio filtergraph so -frames:v
+        # solely controls video length (no float-rounding frame drop).
+        dur_str = format(clip['count'] / clip['fps'], '.9f')
+        cmd += ['-af', f'apad,atrim=0:{dur_str}']
+    else:
+        cmd += ['-an']
+    if video_format in ('mp4', 'mov'):
+        cmd += ['-movflags', '+faststart+use_metadata_tags']
+    cmd += ['-f', 'matroska' if video_format == 'mkv' else video_format, str(temp)]
     fd, progress_name = _ct_tempfile.mkstemp(prefix='.comfythings-mp4-',
                                              suffix='.progress', dir=str(temp.parent))
     _ct_os.close(fd)
     cmd[1:1] = ['-progress', progress_name, '-stats_period', '0.5']
-    def show_encoded_frames(fallback=0):
+
+    def show_encoded_frames():
         if progress is None:
             return
         try:
-            data = _ct_Path(progress_name).read_text('utf-8',errors='replace')
-            matches = _ct_re.findall(r'(?m)^frame=(\d+)',data)
+            with open(progress_name, 'rb') as pf:
+                pf.seek(0, 2)
+                size = pf.tell()
+                pf.seek(max(0, size - 4096))
+                data = pf.read().decode('utf-8', errors='replace')
+            matches = _CT_FFMPEG_FRAME_RE.findall(data)
             count = int(matches[-1]) if matches else 0
-        except (OSError,ValueError):
-            count=0
-        progress.done = max(progress.done, min(clip['count'],count))
-        progress.show(getattr(progress,'encoding_label','Encoding %s' % video_format.upper()))
+        except (OSError, ValueError):
+            count = 0
+        progress.done = max(progress.done, min(clip['count'], count))
+        progress.show(getattr(progress, 'encoding_label', 'Encoding %s' % video_format.upper()))
+
     try:
-      with _ct_tempfile.TemporaryFile() as err:
-        proc=_ct_subprocess.Popen(cmd,stdin=_ct_subprocess.PIPE if not png_pattern else _ct_subprocess.DEVNULL,
-                                  stdout=_ct_subprocess.DEVNULL, stderr=err)
-        try:
-            if not png_pattern:
-                for frame_ordinal, row in enumerate(rows,1):
-                    _, lineage, logical, _, _, h = row
-                    tensor_id, w, hgt = index[(lineage, logical)]
-                    if proc.poll() is not None:
-                        raise CTError('FFmpeg exited before receiving all frame data')
-                    pixels=_ct_decode_pixels(conn,tensor_id,w,hgt)
-                    if spec['input_bits']==16:
-                        for raw_row in _ct_mp4_rgb48_rows(pixels):
-                            proc.stdin.write(raw_row)
-                    else:
-                        proc.stdin.write(_ct_mp4_rgb24(pixels))
-                    if progress is not None and (frame_ordinal % 3 == 0 or frame_ordinal == clip['count']):
-                        show_encoded_frames(frame_ordinal)
-                proc.stdin.close()
-            import time as _ct_mp4_time
-            deadline=_ct_mp4_time.monotonic()+3600
-            while True:
-                try:
-                    code=proc.wait(timeout=0.5)
-                    break
-                except _ct_subprocess.TimeoutExpired:
-                    show_encoded_frames()
-                    if _ct_mp4_time.monotonic()>deadline:
-                        raise CTError('FFmpeg encoding exceeded one-hour timeout')
-            if code == 0 and progress is not None:
-                progress.done = clip['count']
-                progress.show(getattr(progress,'encoding_label','Encoding %s' % video_format.upper()))
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-            raise
-        if code:
-            err.seek(0)
-            detail=err.read(12_000).decode('utf-8','replace').strip()
-            raise CTError('FFmpeg failed (%s): %s' % (code,detail[-2500:]))
+        with _ct_tempfile.TemporaryFile() as err:
+            proc = _ct_subprocess.Popen(
+                cmd,
+                stdin=_ct_subprocess.PIPE if not png_pattern else _ct_subprocess.DEVNULL,
+                stdout=_ct_subprocess.DEVNULL,
+                stderr=err)
+            deadline = _ct_time.monotonic() + 3600
+            broken_pipe = False
+            try:
+                if not png_pattern:
+                    for frame_ordinal, row in enumerate(rows, 1):
+                        if _ct_time.monotonic() > deadline:
+                            raise CTError('FFmpeg encoding exceeded one-hour timeout')
+                        _, lineage, logical, _, _, _ = row
+                        tensor_id, w, hgt = index[(lineage, logical)]
+                        if proc.poll() is not None:
+                            broken_pipe = True
+                            break
+                        pixels = _ct_decode_pixels(conn, tensor_id, w, hgt)
+                        try:
+                            if spec['input_bits'] == 16:
+                                for raw_band in _ct_mp4_rgb48_rows(pixels, assume_finite=True):
+                                    proc.stdin.write(raw_band)
+                            else:
+                                proc.stdin.write(_ct_mp4_rgb24(pixels, assume_finite=True))
+                        except (BrokenPipeError, OSError):
+                            broken_pipe = True
+                            break
+                        if progress is not None and (frame_ordinal % 3 == 0 or frame_ordinal == clip['count']):
+                            show_encoded_frames()
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        broken_pipe = True
+                while True:
+                    try:
+                        code = proc.wait(timeout=0.5)
+                        break
+                    except _ct_subprocess.TimeoutExpired:
+                        show_encoded_frames()
+                        if _ct_time.monotonic() > deadline:
+                            raise CTError('FFmpeg encoding exceeded one-hour timeout')
+                if code == 0 and not broken_pipe and progress is not None:
+                    progress.done = clip['count']
+                    progress.show(getattr(progress, 'encoding_label', 'Encoding %s' % video_format.upper()))
+            except BaseException:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                raise
+            if code or broken_pipe:
+                err.seek(0, 2)
+                end = err.tell()
+                err.seek(max(0, end - 12_000))
+                detail = err.read().decode('utf-8', 'replace').strip()
+                raise CTError('FFmpeg failed (%s): %s' % (code, detail[-2500:]))
     finally:
+        if meta_file is not None:
+            meta_file.unlink(missing_ok=True)
         _ct_Path(progress_name).unlink(missing_ok=True)
 
 
 def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
                    *, ffmpeg_tools=None, dry_run=False, no_birthtime=False, show_progress=True,
                    destination=None, frame_source_dir=None, video_format='mp4', video_quality='default',
-                   filename_prefix='DrawThings', video_status=None, workflow_metadata=None):
-    """Export a full clip atomically, with deterministic ownership and resume.
-
-    Only the source database is read. Audio intermediates are temporary.
-    PNGs are reused only when every frame's provenance and pixels verify.
-    """
-    if len(rows)!=clip['count'] or [r[5]['index_in_a_clip'] for r in rows]!=list(range(clip['count'])):
+                   filename_prefix='DrawThings', video_status=None, workflow_metadata=None,
+                   verify=True, trusted_frames=None):
+    """Export a full clip atomically, with deterministic ownership and resume."""
+    if len(rows) != clip['count'] or [r[5]['index_in_a_clip'] for r in rows] != list(range(clip['count'])):
         raise CTError('clip %s is missing ordered frames; MP4 export requires a complete clip'
                       % clip['id'])
     if dry_run:
         return 'planned'
     if not ffmpeg_tools:
-        ffmpeg_tools=_ct_ffmpeg_tools(video_format, video_quality)
-    ffmpeg,probe=ffmpeg_tools
-    desc=None
+        ffmpeg_tools = _ct_ffmpeg_tools(video_format, video_quality)
+    ffmpeg, probe = ffmpeg_tools
+    desc = None
     if clip['audio_id'] and not no_audio:
         try:
-            desc=_ct_audio_tensor_descriptor(conn,clip)
+            desc = _ct_audio_tensor_descriptor(conn, clip)
         except Exception as exc:
-            # Still export a usable silent MP4. Never invent a sample rate.
             print('    WARNING: clip %s audio cannot be decoded; making silent MP4: %s' %
-                  (clip['id'],exc),file=_ct_sys.stderr)
-    spec=_ct_video_profile(video_format, video_quality)
-    owner={'source':_CT_MP4_SOURCE,'database_name':dbname,
-           'clip_id':clip['id'],'frame_count':clip['count'],
-           'fps':clip['fps'],'mp4_width':(clip['width']+1)//2*2 if spec['padded'] else clip['width'],
-           'mp4_height':(clip['height']+1)//2*2 if spec['padded'] else clip['height'],
-           'audio_present':bool(desc), 'codec':spec['codec']+'+'+spec['audio_codec'] if desc else spec['codec'],
-           'container':video_format,
-           'input_fingerprint':_ct_mp4_plan_fingerprint(clip,rows,index,desc),
-           'encoding_profile':spec['profile']}
-    # Preserve established default ownership metadata for safe resumption. Only
-    # new profiles claim a pixel-format constraint in container provenance.
+                  (clip['id'], exc), file=_ct_sys.stderr)
+    spec = _ct_video_profile(video_format, video_quality)
+    owner = {'source': _CT_MP4_SOURCE, 'database_name': dbname,
+             'clip_id': clip['id'], 'frame_count': clip['count'],
+             'fps': clip['fps'], 'mp4_width': (clip['width'] + 1) // 2 * 2 if spec['padded'] else clip['width'],
+             'mp4_height': (clip['height'] + 1) // 2 * 2 if spec['padded'] else clip['height'],
+             'audio_present': bool(desc), 'codec': spec['codec'] + '+' + spec['audio_codec'] if desc else spec['codec'],
+             'container': video_format,
+             'input_fingerprint': _ct_mp4_plan_fingerprint(clip, rows, index, desc),
+             'encoding_profile': spec['profile']}
     if video_quality != 'default':
-        owner['video_pixel_format']=spec['pixel']
-        owner['audio_codec']=spec['audio_codec']
-    # Final MP4s belong in output_dir/videos/, never inside
-    # the per-clip PNG/WAV directory. MP4-only creates no per-clip folders.
+        owner['video_pixel_format'] = spec['pixel']
+        owner['audio_codec'] = spec['audio_codec']
     if destination is None:
         raise CTError('internal error: video destination must be explicit')
-    dest=destination
-    work_dir=dest.parent
-    existing_frames_dir=frame_source_dir if frame_source_dir is not None else folder
+    dest = destination
+    work_dir = dest.parent
+    existing_frames_dir = frame_source_dir if frame_source_dir is not None else folder
     if dest.exists() or dest.is_symlink():
         if dest.is_symlink() or not dest.is_file():
-            raise CTError('MP4 destination is not a regular file: '+str(dest))
-        previous=_ct_mp4_owner(dest,probe)
+            raise CTError('MP4 destination is not a regular file: ' + str(dest))
+        ok, info = _ct_mp4_verify(dest, owner, probe, return_info=True)
+        previous = _ct_mp4_owner_from_info(info)
         if previous is None or previous.get('database_name') != dbname or previous.get('clip_id') != clip['id']:
-            raise CTError('unrelated or unverifiable video.mp4 occupies '+str(dest))
-        if (_ct_mp4_owner_equivalent(previous,owner) and _ct_mp4_verify(dest,owner,probe) and
-                _ct_mp4_decode_ok(ffmpeg,dest)):
+            raise CTError('unrelated or unverifiable video file occupies ' + str(dest))
+        if ok and _ct_mp4_owner_equivalent(previous, owner) and (not verify or _ct_mp4_decode_ok(ffmpeg, dest)):
             return 'verified'
-        repair=True
+        repair = True
     else:
-        repair=False
-    # Previously supported output layouts placed MP4s directly in output_dir or as video.mp4
-    # inside individual clip folders, or as a flat MP4 in the clip
-    # folder's parent. Reuse and move only *fully* verified same-clip media.
+        repair = False
     if video_format == 'mp4' and not repair and not dest.exists():
-        base=filename_prefix+'_'+_ct_dt_from_epoch_us(rows[0][0],utc).strftime('%Y%m%d_%H%M%S_%f')
-        output_root=dest.parent.parent
-        candidates=[existing_frames_dir/_CT_MP4_NAME,
-                    output_root/(base+'.mp4')]
-        candidates.extend(sorted(output_root.glob(base+'_*.mp4')))
-        # Also check video.mp4 in an existing clip directory.
-        candidates.extend(sorted(output_root.glob(base+'*/video.mp4')))
-        # Some existing layouts use the clip directory for video files.
+        base = filename_prefix + '_' + _ct_dt_from_epoch_us(rows[0][0], utc).strftime('%Y%m%d_%H%M%S_%f')
+        output_root = dest.parent.parent
+        candidates = [existing_frames_dir / _CT_MP4_NAME, output_root / (base + '.mp4')]
+        candidates.extend(sorted(output_root.glob(base + '_*.mp4')))
+        candidates.extend(sorted(output_root.glob(base + '*/video.mp4')))
         for legacy in dict.fromkeys(candidates):
-            if legacy==dest or legacy.is_symlink() or not legacy.is_file():
+            if legacy == dest or legacy.is_symlink() or not legacy.is_file():
                 continue
-            old_owner=_ct_mp4_owner(legacy,probe)
-            if (_ct_mp4_owner_equivalent(old_owner,owner) and _ct_mp4_verify(legacy,owner,probe)
-                    and _ct_mp4_decode_ok(ffmpeg,legacy)):
-                dest.parent.mkdir(parents=True,exist_ok=True)
-                _ct_os.link(legacy,dest)
+            ok, legacy_info = _ct_mp4_verify(legacy, owner, probe, return_info=True)
+            old_owner = _ct_mp4_owner_from_info(legacy_info)
+            if (ok and _ct_mp4_owner_equivalent(old_owner, owner)
+                    and (not verify or _ct_mp4_decode_ok(ffmpeg, legacy))):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _ct_link_or_copy_exclusive(legacy, dest)
                 legacy.unlink()
-                try:
-                    legacy.parent.rmdir()
-                except OSError:
-                    pass
+                if legacy.parent != output_root:
+                    try:
+                        legacy.parent.rmdir()
+                    except OSError:
+                        pass
                 return 'verified'
-    work_dir.mkdir(parents=True,exist_ok=True)
-    # Verify the precision of EVERY cached frame. For 10/16-bit video we
-    # decode original FPZIP instead of promoting any 8-bit frame PNG.
-    pattern=(_ct_mp4_existing_frames(existing_frames_dir,rows,clip,dbname,utc,filename_prefix,
-                                     require_16bit=(spec['input_bits']==16))
-             if existing_frames_dir.is_dir() else None)
-    audio_path=None
-    temp_audio=None
-    temp=None
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pattern = (_ct_mp4_existing_frames(existing_frames_dir, rows, clip, dbname, utc, filename_prefix,
+                                       require_16bit=(spec['input_bits'] == 16),
+                                       trusted_paths=trusted_frames)
+               if existing_frames_dir.is_dir() else None)
+    audio_path = None
+    temp_audio = None
+    temp = None
     try:
-        audio_path,temp_audio=_ct_mp4_temp_audio(conn,clip,desc,work_dir,dbname,
-            source_audio_dir=existing_frames_dir)
-        fd,name=_ct_tempfile.mkstemp(prefix='.comfythings-mp4-',suffix='.'+video_format,dir=str(work_dir))
+        audio_path, temp_audio = _ct_mp4_temp_audio(conn, clip, desc, work_dir, dbname,
+                                                    source_audio_dir=existing_frames_dir)
+        fd, name = _ct_tempfile.mkstemp(prefix='.comfythings-mp4-', suffix='.' + video_format, dir=str(work_dir))
         _ct_os.close(fd)
-        temp=_ct_Path(name)
+        temp = _ct_Path(name)
         if video_status is not None:
-            video_status.encoding(clip['count'],video_format)
-            prog=video_status
+            video_status.encoding(clip['count'], video_format)
+            prog = video_status
         else:
-            prog=_CTProgress(clip['count'],enabled=show_progress,show_detail=True,animate=True)
+            prog = _CTProgress(clip['count'], enabled=show_progress, show_detail=True, animate=True)
             prog.show(f'Clip {clip["id"]} | Encoding {video_format.upper()}')
         try:
-            _ct_ffmpeg_encode_mp4(ffmpeg,temp,clip,rows,index,conn,pattern,audio_path,owner,progress=prog,video_format=video_format,video_quality=video_quality,workflow_metadata=workflow_metadata)
+            _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, pattern, audio_path, owner,
+                                  progress=prog, video_format=video_format, video_quality=video_quality,
+                                  workflow_metadata=workflow_metadata)
         finally:
             if video_status is not None:
                 prog.clear()
@@ -7631,27 +7019,25 @@ def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
                 prog.cancel()
         if video_status is not None:
             video_status.stage(f'Verifying {video_format.upper()}')
-        if not _ct_mp4_verify(temp,owner,probe):
-            raise CTError('new MP4 failed metadata, dimensions, codec, audio or frame-count verification')
-        if workflow_metadata is not None and not _ct_video_metadata_complete(
-                _ct_ffprobe(temp,probe), workflow_metadata):
+        ok, new_info = _ct_mp4_verify(temp, owner, probe, return_info=True)
+        if not ok:
+            raise CTError('new video failed metadata, dimensions, codec, audio or frame-count verification')
+        if workflow_metadata is not None and not _ct_video_metadata_complete(new_info, workflow_metadata):
             raise CTError('new video failed embedded workflow/source metadata verification')
-        # Full media decode catches damaged bitstreams rather than trusting
-        # the container headers alone.
-        if not _ct_mp4_decode_ok(ffmpeg,temp):
-            raise CTError('new MP4 fails full video/audio decode verification')
+        if verify and not _ct_mp4_decode_ok(ffmpeg, temp):
+            raise CTError('new video fails full video/audio decode verification')
         try:
-            _ct_set_created_time(temp,rows[0][0],set_birthtime=(
-                _ct_sys.platform=='darwin' and not no_birthtime))
+            _ct_set_created_time(temp, rows[0][0], set_birthtime=(
+                _ct_sys.platform == 'darwin' and not no_birthtime))
         except OSError as exc:
-            print('    WARNING: MP4 timestamp update failed: '+str(exc),file=_ct_sys.stderr)
+            print('    WARNING: video timestamp update failed: ' + str(exc), file=_ct_sys.stderr)
         if repair:
-            current=_ct_mp4_owner(dest,probe)
-            if not current or current.get('database_name')!=dbname or current.get('clip_id')!=clip['id']:
-                raise CTError('previous MP4 ownership changed; refusing replacement')
+            current = _ct_mp4_owner(dest, probe)
+            if not current or current.get('database_name') != dbname or current.get('clip_id') != clip['id']:
+                raise CTError('previous video ownership changed; refusing replacement')
         if video_status is not None:
             video_status.stage(f'Saving {video_format.upper()}')
-        _ct_publish_temp(temp,dest,repair=repair)
+        _ct_publish_temp(temp, dest, repair=repair)
         return 'saved'
     finally:
         if temp_audio is not None:
@@ -7659,15 +7045,50 @@ def _ct_export_mp4(conn, index, clip, rows, folder, dbname, utc, no_audio,
         if temp is not None:
             temp.unlink(missing_ok=True)
 
-def ct_main(argv=None):
+_CT_WORKER_CONN = None
+
+
+def _ct_worker_init(db_path):
+    global _CT_WORKER_CONN
+    _CT_WORKER_CONN = _ct_read_only_connection(db_path, check_integrity=False)
+
+
+def _ct_worker_render_png(job):
+    """Top-level picklable worker: decode FPZIP, write PNG, validate temp file."""
+    (temp_path, tensor_id, width, height, meta, workflow, api, blob,
+     provenance, bit_depth, png_filter, compression_level, clip_info,
+     deep_verify, unix_us, set_birthtime) = job
+    temp = _ct_Path(temp_path)
+    try:
+        pixels = _ct_decode_pixels(_CT_WORKER_CONN, tensor_id, width, height)
+        _ct_write_rgb_png(temp, pixels, meta, workflow, api, blob, provenance,
+                          bit_depth, png_filter, compression_level,
+                          output_fd=None, clip_info=clip_info,
+                          sync_file=False, assume_finite=True)
+        _ct_validate_export(temp, provenance, (width, height), bit_depth,
+                            meta, workflow, api, deep_pixels=deep_verify,
+                            clip_info=clip_info, history_blob=blob)
+        timestamp_warning = None
+        try:
+            _ct_set_created_time(temp, unix_us, set_birthtime=set_birthtime)
+        except OSError as exc:
+            timestamp_warning = str(exc)
+        return {'ok': True, 'timestamp_warning': timestamp_warning}
+    except Exception as exc:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {'ok': False, 'error': str(exc)}
+
+
+def _ct_parse_args(argv=None):
     p = _ct_argparse.ArgumentParser(
-        description='ComfyThings v1.02: Draw Things database -> ComfyUI PNGs, workflows and video (atomic/resumable)')
+        description='ComfyThings %s: Draw Things database -> ComfyUI PNGs, workflows and video (atomic/resumable)' % CT_VERSION)
     p.add_argument('database', type=_ct_Path,
                    help='Draw Things database COPY (extension .sqlite3 optional)')
     p.add_argument('output_dir', type=_ct_Path, nargs='?', default=None,
                    help='destination directory (default: database name, in current directory)')
-    # Architecture-aware conversion is the only output policy. No external
-    # model-catalog flags or legacy workflow selection; all are obsolete.
     recovery_options = p.add_mutually_exclusive_group()
     recovery_options.add_argument('--recover-empty-slots', dest='recover_empty_slots',
                                   action='store_true', default=True,
@@ -7697,13 +7118,17 @@ def ct_main(argv=None):
                    help='disable animated progress, showing concise phases and final summary')
     p.add_argument('--no-integrity-check', action='store_true',
                    help='skip full SQLite PRAGMA quick_check for trusted database copies (default: check)')
+    p.add_argument('--offline', action='store_true',
+                   help='disable online Civitai model-family lookups (also skipped during --dry-run)')
+    p.add_argument('--jobs', type=int, default=1, metavar='N',
+                   help='parallel PNG export workers (default: 1; 0 = auto up to 8 cores)')
     p.add_argument('--verbose', '-v', action='store_true',
                    help='show per-clip and per-image details; disables live progress bars')
     verification = p.add_mutually_exclusive_group()
     verification.add_argument('--verify', dest='verify', action='store_true',
                               help='deep-check the zlib pixel stream (default; retained for compatibility)')
     verification.add_argument('--no-verify', dest='verify', action='store_false',
-                              help='skip the optional deep pixel-stream check for newly exported PNGs')
+                              help='skip deep pixel-stream/video-decode checks for newly exported files')
     p.set_defaults(verify=True)
     video = p.add_argument_group('Video', 'Videos embed ComfyUI workflows by default; separate workflow PNGs are opt-in.')
     video.add_argument('--images-only', action='store_true',
@@ -7720,7 +7145,7 @@ def ct_main(argv=None):
                        help='also export every video frame as PNG; the first numbered frame includes its video workflow')
     video.add_argument('--video-export-audio', action='store_true',
                        help='also export a clip-named standalone WAV (does not affect encoded-video audio)')
-    video.add_argument('--video-format', choices=('mp4','mov','mkv','webm'), default=None,
+    video.add_argument('--video-format', choices=('mp4', 'mov', 'mkv', 'webm'), default=None,
                        help='video container (default: mp4; mkv for lossless); WebM defaults to VP9/Opus')
     video.add_argument('--video-quality', choices=_CT_VIDEO_QUALITIES, default='default',
                        help='default=H.264 CRF18; high=H.264 CRF14; professional=10-bit HEVC; lossless=16-bit FFV1/float PCM MKV')
@@ -7737,17 +7162,12 @@ def ct_main(argv=None):
     if a.embed_existing_video_workflows:
         if a.output_dir is not None:
             p.error('existing-video mode accepts one video file or directory (no output directory)')
-        try:
-            return _ct_reintegrate_existing_video_workflows(
-                a.database, recursive=a.recursive, dry_run=a.dry_run, verbose=a.verbose)
-        except KeyboardInterrupt:
-            print('\nInterrupted; previously completed video updates remain intact.', file=_ct_sys.stderr)
-            return 130
-        except Exception as exc:
-            print('ComfyThings ERROR: ' + str(exc), file=_ct_sys.stderr)
-            return 1
+        return a, p
     if a.recursive:
         p.error('--recursive requires --embed-existing-video-workflows')
+    if a.jobs < 0:
+        p.error('--jobs must be >= 0')
+    a.jobs = min(_ct_os.cpu_count() or 1, 8) if a.jobs == 0 else a.jobs
     try:
         a.filename_prefix = _ct_filename_prefix(a.filename_prefix)
     except ValueError as exc:
@@ -7758,12 +7178,8 @@ def ct_main(argv=None):
         _ct_video_profile(a.video_format, a.video_quality)
     except CTError as exc:
         p.error(str(exc))
-    # Draw Things project names may contain spaces, dots or Unicode. Append
-    # only the database extension; do not rename or modify the source DB.
-    if a.database.suffix.casefold() != '.sqlite3':
+    if not a.database.exists() and a.database.suffix.casefold() != '.sqlite3':
         a.database = _ct_Path(str(a.database) + '.sqlite3')
-    # Destination defaults to the database's filename stem in the current
-    # working directory, never next to the live Draw Things app container.
     if a.output_dir is None:
         a.output_dir = _ct_Path(a.database.stem)
     if a.limit < 0:
@@ -7786,103 +7202,267 @@ def ct_main(argv=None):
     if a.images_only and (a.videos_only or a.video_workflows_only or a.video_export_frames
                           or a.video_export_audio or a.video_workflows is True):
         p.error('--images-only conflicts with explicit video export options')
-    if a.videos_only and a.images_only:
-        p.error('--videos-only cannot be combined with --images-only')
     if a.video_workflows_only and (a.video_export_frames or a.video_export_audio or a.images_only):
         p.error('--video-workflows-only cannot be combined with frames, WAVs or --images-only')
     a.export_mp4 = not (a.no_videos or a.images_only or a.video_workflows_only)
     a.export_frames = a.video_export_frames and not a.images_only and not a.video_workflows_only
     a.export_audio = a.video_export_audio and not a.images_only and not a.video_workflows_only
-    a.export_workflows = (not a.images_only and
-                          (a.video_workflows_only or a.video_workflows))
+    a.export_workflows = (not a.images_only and (a.video_workflows_only or a.video_workflows))
+    if a.videos_only and not (a.export_mp4 or a.export_frames or a.export_audio or a.export_workflows):
+        p.error('--videos-only with --no-videos requires at least one video sub-output (--video-workflows, --video-export-frames, or --video-export-audio)')
     if a.limit and a.export_mp4:
         p.error('--limit cannot be combined with encoded video export; clips must be complete (use --no-videos)')
     if not 0 <= a.compression_level <= 9:
         p.error('--compression-level must be between 0 and 9')
     if a.database.resolve() == a.output_dir.resolve():
         p.error('output directory cannot be the database file')
-    if a.output_dir.exists() and not a.output_dir.is_dir():
-        p.error('output path exists but is not a directory')
-    # Print before SQLite quick_check and tensor/history scanning, which can
-    # take a noticeable amount of time on large Draw Things databases.
-    # flush=True ensures the user immediately sees that the process started.
-    print('\n' + _ct_console_header(CT_VERSION), flush=True)
+    if a.output_dir.is_symlink() or (a.output_dir.exists() and not a.output_dir.is_dir()):
+        p.error('output path exists but is not a directory (or is a symlink)')
+    return a, p
+
+
+def _ct_prepare_database(a, prep):
+    if a.no_integrity_check:
+        prep.begin('Opening database (integrity check skipped by request)')
+        conn = _ct_read_only_connection(a.database, check_integrity=False)
+    else:
+        prep.begin('Checking SQLite database integrity')
+        conn = _ct_read_only_connection(a.database)
+    prep.finish()
     try:
-        # Fail FAST before SQLite scan, any PNG, any output directory, and
-        # even before the destination lock file if MP4 tools are missing.
-        # Dry-run remains an inspection-only operation with no FFmpeg dependency.
+        prep.begin('Counting database records')
+        def _prepare_count(table):
+            try:
+                return conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
+            except _ct_sqlite3.OperationalError as error:
+                if 'no such table' in str(error):
+                    return None
+                raise
+        tensor_count = _prepare_count('tensordata')
+        history_count = _prepare_count('tensorhistorynode')
+        prep.finish()
+        prep.begin('Indexing image tensors', total=tensor_count)
+        index = _ct_tensor_index(conn, progress=prep)
+        prep.finish()
+        prep.begin('Scanning generation histories', total=history_count)
+        all_records, damaged_history = _ct_collect_history(conn, progress=prep)
+        prep.finish()
+        video_requested = (a.export_mp4 or a.export_frames or a.export_audio or a.export_workflows)
+        clips = {}
+        if video_requested:
+            prep.begin('Reading video clip records')
+            clips = _ct_read_clips(conn)
+            prep.finish()
+        prep.begin('Validating clip histories')
+        clip_groups, video_warnings = (_ct_preflight_video(all_records, clips)
+                                       if video_requested else ({}, []))
+        prep.finish()
+        resolved_tensor_clips = {}
+        if video_requested and clip_groups:
+            prep.begin('Resolving video frame tensors', total=sum(len(rows) for rows in clip_groups.values()))
+            resolved_tensor_clips = _ct_resolve_video_tensor_streams(
+                conn, index, clip_groups, clips, progress=prep)
+            prep.finish()
+        resolved_still_images = {}
+        placeholder_resolved = set()
+        shared_placeholder_resolved = set()
+        editing_append_resolved = set()
+        if not (a.videos_only or a.video_workflows_only):
+            still_ambiguous_count = sum(
+                r[5]['clip_id'] == -1 and
+                isinstance(index.get((r[1], r[2])), CTError) and
+                str(index[(r[1], r[2])]).startswith('ambiguous image tensor references')
+                for r in all_records)
+            if still_ambiguous_count:
+                prep.begin('Resolving still-image tensor references', total=still_ambiguous_count)
+                resolved_still_images = _ct_resolve_still_tensor_references(
+                    conn, index, all_records, progress=prep,
+                    allow_empty_slot=a.recover_empty_slots,
+                    placeholder_resolved=placeholder_resolved,
+                    shared_placeholder_resolved=shared_placeholder_resolved,
+                    allow_editing_append=a.recover_editing_sequences,
+                    editing_append_resolved=editing_append_resolved)
+                prep.finish()
+        return {
+            'conn': conn, 'index': index, 'all_records': all_records,
+            'damaged_history': damaged_history, 'clips': clips,
+            'clip_groups': clip_groups, 'video_warnings': video_warnings,
+            'resolved_tensor_clips': resolved_tensor_clips,
+            'resolved_still_images': resolved_still_images,
+            'placeholder_resolved': placeholder_resolved,
+            'shared_placeholder_resolved': shared_placeholder_resolved,
+            'editing_append_resolved': editing_append_resolved,
+        }
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _ct_prepare_video_layout(a, selected_clips, clip_groups, clips, progress, ffmpeg_tools):
+    videos_root = a.output_dir / 'videos'
+    video_dirs = {}
+    split_dirs = {}
+    mp4_destinations = {}
+    claimed_dirs = set()
+    claimed_legacy_dirs = set()
+    claimed_mp4s = set()
+    probe = ffmpeg_tools[1] if ffmpeg_tools else None
+    for cid in sorted(selected_clips, key=lambda c: (clip_groups[c][0][0], c)):
+        first = clip_groups[cid][0]
+        dirname = a.filename_prefix + '_' + _ct_dt_from_epoch_us(first[0], a.utc).strftime('%Y%m%d_%H%M%S_%f')
+        current, splits = _ct_choose_video_directory(
+            videos_root, clips[cid], dirname, a.database.name, claimed_dirs)
+        previous, old_splits = _ct_choose_video_directory(
+            a.output_dir, clips[cid], dirname, a.database.name, claimed_legacy_dirs)
+        prev_owned = (previous.is_dir() and
+                      _ct_video_directory_owner(previous, a.database.name, cid) is not None)
+        current_owned = (current.is_dir() and
+                         _ct_video_directory_owner(current, a.database.name, cid) is not None)
+        if (a.filename_prefix == 'DrawThings' and prev_owned and
+                not current_owned and not current.exists() and not current.is_symlink() and not a.dry_run):
+            videos_root.mkdir(parents=True, exist_ok=True)
+            previous.rename(current)
+            current_owned = True
+            prev_owned = False
+        if a.export_frames or a.export_audio or a.export_workflows:
+            video_dirs[cid] = current
+            split_dirs[cid] = list(splits) + ([previous] + old_splits if prev_owned else [])
+        else:
+            video_dirs[cid] = current if current_owned else previous if prev_owned else current
+            split_dirs[cid] = []
+        if a.export_mp4:
+            mp4_destinations[cid] = _ct_choose_root_mp4_path(
+                videos_root, dirname, a.database.name, cid, claimed_mp4s,
+                video_format=a.video_format,
+                encoding_profile=_ct_video_profile(a.video_format, a.video_quality)['profile'],
+                probe=probe)
+    for cid in sorted(selected_clips):
+        if split_dirs[cid]:
+            progress.message('    Reconciling prior split folders for clip %s...' % cid)
+            moved, dup_frames, dup_audio = _ct_reunite_video_frames(
+                video_dirs[cid], split_dirs[cid], a.database.name, cid, dry_run=a.dry_run)
+            progress.message('    %s %d existing frame(s) into the canonical clip folder; '
+                             '%s %d redundant PNG(s), %d redundant WAV(s)' % (
+                                 'Would move' if a.dry_run else 'Moved', moved,
+                                 'would remove' if a.dry_run else 'removed', dup_frames, dup_audio))
+    for cid in sorted(selected_clips):
+        folder = video_dirs[cid]
+        if folder.is_dir() and not folder.is_symlink():
+            status = _ct_normalize_legacy_video_audio(folder, a.database.name, cid, dry_run=a.dry_run)
+            if status != 'unchanged':
+                progress.message('    Clip %s: %s legacy audio.wav -> %s.wav' % (
+                    cid, status.replace('-', ' '), folder.name))
+    if a.export_workflows:
+        for cid in sorted(selected_clips):
+            if a.filename_prefix != 'DrawThings':
+                continue
+            status = _ct_migrate_old_workflow_first_frame(
+                videos_root, video_dirs[cid], a.database.name, cid,
+                clip_groups[cid][0], dry_run=a.dry_run,
+                expected_dims=(clips[cid]['width'], clips[cid]['height']))
+            if status != 'none':
+                progress.message('    Clip %s: %s legacy first-frame PNG as workflow PNG' % (cid, status))
+    return video_dirs, mp4_destinations
+
+
+def _ct_is_connected_video_graph(workflow):
+    node_types = {n.get('type') for n in workflow.get('nodes', [])}
+    return {'SaveVideo', 'CreateVideo'} <= node_types and bool(workflow.get('links'))
+
+
+def _ct_print_summary(a, stats, video_warnings, damaged_history, diagnostics):
+    print()
+    verb = 'planned' if a.dry_run else 'exported'
+    if stats['images_exported']:
+        print(f'Images {verb}: {stats["images_exported"]}')
+    if stats['workflows_exported']:
+        print(f'Video workflow PNGs {verb}: {stats["workflows_exported"]}')
+    video_workflows_by_clip = stats['video_workflows_by_clip']
+    if video_workflows_by_clip:
+        connected = sum(v == 'connected' for v in video_workflows_by_clip.values())
+        informational = sum(v == 'informational' for v in video_workflows_by_clip.values())
+        print(f'Video workflows represented: {len(video_workflows_by_clip)} clip(s)')
+        print(f'    Connected generation graphs: {connected}')
+        print(f'    Informational-only workflows: {informational}')
+    if stats['frames_exported']:
+        print(f'Video frames {verb}: {stats["frames_exported"]} ({len(stats["videos_exported"])} clip(s))')
+    audio_stats = stats['audio_stats']
+    audio_exported = audio_stats['planned'] if a.dry_run else (audio_stats['saved'] + audio_stats['repaired'])
+    if audio_exported:
+        print(f'Audio files {verb}: {audio_exported}')
+    mp4_stats = stats['mp4_stats']
+    if mp4_stats['saved'] or mp4_stats['planned']:
+        print(f'Video files {verb}: {mp4_stats["planned"] if a.dry_run else mp4_stats["saved"]}')
+    if mp4_stats['verified']:
+        print(f'Previously exported {a.video_format.upper()} files reused: {mp4_stats["verified"]}')
+    already = stats['skipped'] + audio_stats['verified']
+    if already:
+        print(f'Previously exported files skipped: {already}')
+    if stats['refreshed']:
+        print(f'Outdated workflow PNGs updated: {stats["refreshed"]}')
+    fixed = stats['repaired'] + audio_stats['repaired']
+    if fixed:
+        print(f'Previous exports repaired after validation failure: {fixed}')
+    total_failed = stats['failed'] + audio_stats['failed'] + mp4_stats['failed']
+    if total_failed:
+        print(f'Errors: {total_failed}')
+    _ct_diagnostic_report(video_warnings if not a.images_only else [],
+                          damaged_history, diagnostics, verbose=a.verbose)
+    if a.verbose:
+        print(f'    Video details ({a.video_format.upper()}): {mp4_stats}')
+        print(f'    PNG histories processed: {stats["records_total"]}')
+        print(f'    PNGs {verb}: {stats["exported"]} (workflow updates: {stats["refreshed"]}; validation repairs: {stats["repaired"]})')
+        print(f'    PNGs verified/reused: {stats["skipped"]}')
+        print('    Audio details: ' + ', '.join(f'{name}={audio_stats[name]}'
+              for name in ('saved', 'repaired', 'verified', 'planned', 'no-audio', 'failed')))
+        if stats['noticed']:
+            print(f'    Workflow notes embedded in {stats["noticed"]} PNG(s)')
+    print()
+    if a.dry_run:
+        print(f'Would export to: {a.output_dir.resolve()}')
+    else:
+        print(f'Exported to: {a.output_dir.resolve()}')
+    return total_failed
+
+
+def ct_main(argv=None):
+    a, _parser = _ct_parse_args(argv)
+    if a.embed_existing_video_workflows:
+        try:
+            return _ct_reintegrate_existing_video_workflows(
+                a.database, recursive=a.recursive, dry_run=a.dry_run,
+                verbose=a.verbose, no_birthtime=a.no_set_birthtime)
+        except KeyboardInterrupt:
+            print('\nInterrupted; previously completed video updates remain intact.', file=_ct_sys.stderr)
+            return 130
+        except Exception as exc:
+            print('ComfyThings ERROR: ' + str(exc), file=_ct_sys.stderr)
+            return 1
+    print('\n' + _ct_console_header(CT_VERSION), flush=True)
+    prep = None
+    progress = None
+    video_status = None
+    try:
         ffmpeg_tools_early = (_ct_ffmpeg_tools(a.video_format, a.video_quality)
                               if a.export_mp4 and not a.dry_run else None)
         print('\nPreparing: ' + a.database.name, flush=True)
         prep = _CTPreparation(enabled=not (a.no_progress or a.verbose))
-        if a.no_integrity_check:
-            prep.begin('Opening database (integrity check skipped by request)')
-            conn = _ct_read_only_connection(a.database, check_integrity=False)
-        else:
-            prep.begin('Checking SQLite database integrity')
-            conn = _ct_read_only_connection(a.database)
-        prep.finish()
+        db_state = _ct_prepare_database(a, prep)
+        conn = db_state['conn']
+        index = db_state['index']
+        all_records = db_state['all_records']
+        damaged_history = db_state['damaged_history']
+        clips = db_state['clips']
+        clip_groups = db_state['clip_groups']
+        video_warnings = db_state['video_warnings']
+        resolved_tensor_clips = db_state['resolved_tensor_clips']
+        resolved_still_images = db_state['resolved_still_images']
+        placeholder_resolved = db_state['placeholder_resolved']
+        shared_placeholder_resolved = db_state['shared_placeholder_resolved']
+        editing_append_resolved = db_state['editing_append_resolved']
         try:
-            # The COUNT(*) queries are read-only and avoid loading tensor BLOBs;
-            # show an activity spinner while SQLite computes the record totals.
-            prep.begin('Counting database records')
-            def _prepare_count(table):
-                try:
-                    return conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                except _ct_sqlite3.OperationalError as error:
-                    # An injected/mock connection can implement the scanning
-                    # methods without exposing the source schema. In that case
-                    # display elapsed time rather than a fabricated percentage.
-                    if 'no such table' in str(error):
-                        return None
-                    raise
-            tensor_count=_prepare_count('tensordata')
-            history_count=_prepare_count('tensorhistorynode')
-            prep.finish()
-            prep.begin('Indexing image tensors',total=tensor_count)
-            index = _ct_tensor_index(conn,progress=prep)
-            prep.finish()
-            prep.begin('Scanning generation histories',total=history_count)
-            all_records, damaged_history = _ct_collect_history(conn,progress=prep)
-            prep.finish()
-            video_requested = (a.export_mp4 or a.export_frames or a.export_audio or a.export_workflows)
-            clips={}
-            if video_requested:
-                prep.begin('Reading video clip records')
-                clips=_ct_read_clips(conn)
-                prep.finish()
-            prep.begin('Validating clip histories')
-            clip_groups, video_warnings = (_ct_preflight_video(all_records, clips)
-                                           if video_requested else ({}, []))
-            prep.finish()
-            resolved_tensor_clips={}
-            if video_requested and clip_groups:
-                prep.begin('Resolving video frame tensors',total=sum(len(rows) for rows in clip_groups.values()))
-                resolved_tensor_clips=_ct_resolve_video_tensor_streams(
-                    conn, index, clip_groups, clips, progress=prep)
-                prep.finish()
-            resolved_still_images={}
-            placeholder_resolved=set()
-            shared_placeholder_resolved=set()
-            editing_append_resolved=set()
-            if not (a.videos_only or a.video_workflows_only):
-                still_ambiguous_count = sum(
-                    r[5]['clip_id'] == -1 and
-                    isinstance(index.get((r[1], r[2])), CTError) and
-                    str(index[(r[1], r[2])]).startswith('ambiguous image tensor references')
-                    for r in all_records)
-                if still_ambiguous_count:
-                    prep.begin('Resolving still-image tensor references', total=still_ambiguous_count)
-                    resolved_still_images = _ct_resolve_still_tensor_references(
-                        conn, index, all_records, progress=prep,
-                        allow_empty_slot=a.recover_empty_slots,
-                        placeholder_resolved=placeholder_resolved,
-                        shared_placeholder_resolved=shared_placeholder_resolved,
-                        allow_editing_append=a.recover_editing_sequences,
-                        editing_append_resolved=editing_append_resolved)
-                    prep.finish()
             selected_clips = set(clip_groups)
-            records=[] if (a.videos_only or a.video_workflows_only) else [
+            records = [] if (a.videos_only or a.video_workflows_only) else [
                 (r, 'image') for r in all_records if r[5]['clip_id'] == -1]
             if a.export_frames:
                 records.extend((r, 'frame') for r in all_records if r[5]['clip_id'] != -1)
@@ -7890,20 +7470,16 @@ def ct_main(argv=None):
                 records.extend((rows[0], 'workflow') for rows in clip_groups.values()
                                if rows and rows[0][5]['index_in_a_clip'] == 0)
             records.sort(key=lambda rr: (rr[0][0], rr[0][1], rr[0][2],
-                                          {'workflow':0,'frame':1,'image':2}[rr[1]]))
+                                         {'workflow': 0, 'frame': 1, 'image': 2}[rr[1]]))
             if a.recovery_only:
-                records=[(r,kind) for r,kind in records if
-                         kind == 'image' and (r[1],r[2]) in placeholder_resolved]
+                records = [(r, kind) for r, kind in records if
+                           kind == 'image' and (r[1], r[2]) in placeholder_resolved]
             if a.editing_recovery_only:
-                records=[(r,kind) for r,kind in records if
-                         kind == 'image' and (r[1],r[2]) in editing_append_resolved]
+                records = [(r, kind) for r, kind in records if
+                           kind == 'image' and (r[1], r[2]) in editing_append_resolved]
             if a.limit:
-                records=records[:a.limit]
-                selected_clips={r[5]['clip_id'] for r,typ in records if r[5]['clip_id'] != -1}
-            # Videos are also selected when MP4s or standalone WAVs are requested.
-            # --limit only applies to non-video/diagnostic exports.
-            # Display source database without its containing path; retains the
-            # full path in --verbose diagnostic output below.
+                records = records[:a.limit]
+                selected_clips = {r[5]['clip_id'] for r, _ in records if r[5]['clip_id'] != -1}
             action = 'Planning' if a.dry_run else 'Exporting'
             print(f'{action}: {a.database.name}')
             filtering = 'Adaptive filtering' if a.png_filter == 'adaptive' else 'No filtering'
@@ -7911,7 +7487,7 @@ def ct_main(argv=None):
                 print(f'PNG: {a.bit_depth}-bit RGB, {filtering}, zlib level {a.compression_level}')
             if a.export_mp4:
                 print('Video: %s (%s) with embedded audio when available (FFmpeg)' % (
-                    a.video_format.upper(), 'VP9/Opus' if a.video_format=='webm' else 'FFV1/PCM float32 16-bit RGB' if a.video_quality=='lossless' else 'HEVC 10-bit/AAC' if a.video_quality=='professional' else 'H.264 CRF14/AAC' if a.video_quality=='high' else 'H.264/AAC'))
+                    a.video_format.upper(), 'VP9/Opus' if a.video_format == 'webm' else 'FFV1/PCM float32 16-bit RGB' if a.video_quality == 'lossless' else 'HEVC 10-bit/AAC' if a.video_quality == 'professional' else 'H.264 CRF14/AAC' if a.video_quality == 'high' else 'H.264/AAC'))
             print()
             if placeholder_resolved:
                 print('    Empty-slot still recoveries identified: %d (validated narrow rule)' %
@@ -7938,13 +7514,17 @@ def ct_main(argv=None):
                     sum(resolved_tensor_clips.values()), len(resolved_tensor_clips)))
                 if a.verbose:
                     print('    Resolved clip IDs: ' + ', '.join(map(str, sorted(resolved_tensor_clips))))
-                print()  # Separate tensor-resolution notice from export status.
+                print()
             if a.verbose:
                 print(f'    Generation histories selected: {len(records)}')
                 print('    Filename normalization: off')
                 print('    Workflow policy: architecture-aware connected best-effort reconstruction')
                 print(f'    Database: {a.database}')
                 print(f'    Output directory: {a.output_dir}')
+                if a.offline or a.dry_run:
+                    print('    Civitai online lookups: disabled')
+                if a.jobs > 1:
+                    print(f'    Parallel PNG workers: {a.jobs}')
             if not a.dry_run:
                 a.output_dir.mkdir(parents=True, exist_ok=True)
             from contextlib import nullcontext
@@ -7956,300 +7536,349 @@ def ct_main(argv=None):
                     if old_staging:
                         print('    Recovered from previous interruption: removed %d abandoned staging file(s)'
                               % old_staging)
-                exported, skipped, repaired, refreshed, failed = 0, 0, 0, 0, len(damaged_history)
-                images_exported = 0
-                frames_exported = 0
-                workflows_exported = 0
-                # Unique clips with successfully created, planned, or reused
-                # workflow-bearing first-frame PNGs (no double counting when
-                # both the separate workflow PNG and full frames are requested).
+                exported = skipped = repaired = refreshed = 0
+                failed = len(damaged_history)
+                images_exported = frames_exported = workflows_exported = noticed = 0
                 video_workflows_by_clip = {}
                 videos_exported = set()
-                noticed = 0
                 lines = a.verbose or a.no_progress
                 progress = _CTProgress(len(records), enabled=bool(records) and not (a.no_progress or a.verbose),
                                        planned=a.dry_run, animate=not a.dry_run)
                 progress.errors = len(damaged_history)
                 claimed = set()
-                claimed_dirs = set()
-                claimed_legacy_dirs=set()
-                video_dirs={}
-                split_dirs={}
-                videos_root=a.output_dir/'videos'
-                resolver = _CTModelResolver()
-                mp4_destinations={}
-                claimed_mp4s=set()
-                for cid in sorted(selected_clips, key=lambda c: (clip_groups[c][0][0], c)):
-                    first=clip_groups[cid][0]
-                    dirname=a.filename_prefix+'_'+_ct_dt_from_epoch_us(first[0],a.utc).strftime('%Y%m%d_%H%M%S_%f')
-                    current, splits = _ct_choose_video_directory(
-                        videos_root,clips[cid],dirname,a.database.name,claimed_dirs)
-                    previous, old_splits = _ct_choose_video_directory(
-                        a.output_dir,clips[cid],dirname,a.database.name,claimed_legacy_dirs)
-                    prev_owned=(previous.is_dir() and
-                                _ct_video_directory_owner(previous,a.database.name,cid) is not None)
-                    current_owned=(current.is_dir() and
-                                 _ct_video_directory_owner(current,a.database.name,cid) is not None)
-                    # Relocate an owned clip directory left at the old root
-                    # into videos/, even on MP4-only runs. This does not create
-                    # any *new* per-clip export; it preserves already exported
-                    # PNGs/WAVs and keeps legacy artifacts out of the root.
-                    if (a.filename_prefix == 'DrawThings' and prev_owned and
-                            not current_owned and not current.exists() and not a.dry_run):
-                        videos_root.mkdir(parents=True,exist_ok=True)
-                        previous.rename(current)  # atomic on same filesystem
-                        current_owned=True
-                        prev_owned=False
-                    if a.export_frames or a.export_audio or a.export_workflows:
-                        video_dirs[cid]=current
-                        split_dirs[cid]=list(splits)+( [previous]+old_splits if prev_owned else [] )
-                    else:
-                        # Existing PNG/WAV data is optional as an MP4 source.
-                        video_dirs[cid]=current if current_owned else previous if prev_owned else current
-                        split_dirs[cid]=[]
-                    if a.export_mp4:
-                        mp4_destinations[cid]=_ct_choose_root_mp4_path(
-                            videos_root,dirname,a.database.name,cid,claimed_mp4s, video_format=a.video_format,
-                            encoding_profile=_ct_video_profile(a.video_format,a.video_quality)['profile'])
-                for cid in sorted(selected_clips):
-                    if split_dirs[cid]:
-                        progress.message('    Reconciling prior split folders for clip %s...' % cid)
-                        moved,dup_frames,dup_audio=_ct_reunite_video_frames(
-                            video_dirs[cid],split_dirs[cid],a.database.name,cid,dry_run=a.dry_run)
-                        progress.message('    %s %d existing frame(s) into the canonical clip folder; '
-                                         '%s %d redundant PNG(s), %d redundant WAV(s)' % (
-                            'Would move' if a.dry_run else 'Moved',moved,
-                            'would remove' if a.dry_run else 'removed',dup_frames,dup_audio))
-                # An MP4-only rerun still needs to finish layout migration:
-                # historic audio.wav must become <clip-stem>.wav even though
-                # standalone audio was NOT requested this time. Do not load
-                # audio tensors or touch any non-ComfyThings-owned WAV.
-                for cid in sorted(selected_clips):
-                    folder = video_dirs[cid]
-                    if folder.is_dir() and not folder.is_symlink():
-                        status = _ct_normalize_legacy_video_audio(
-                            folder, a.database.name, cid, dry_run=a.dry_run)
-                        if status != 'unchanged':
-                            progress.message('    Clip %s: %s legacy audio.wav -> %s.wav' % (
-                                cid, status.replace('-', ' '), folder.name))
-                if a.export_workflows:
-                    for cid in sorted(selected_clips):
-                        if a.filename_prefix != 'DrawThings':
-                            continue  # no legacy prefix migration under custom naming
-                        status=_ct_migrate_old_workflow_first_frame(
-                            videos_root, video_dirs[cid], a.database.name, cid,
-                            clip_groups[cid][0], dry_run=a.dry_run)
-                        if status != 'none':
-                            progress.message('    Clip %s: %s legacy first-frame PNG as workflow PNG' % (cid,status))
-                diagnostics=[]
+                foreign_cache = {}
+                text_cache = {}
+                trusted_frames = set()
+                cached_video_workflows = {}
+                sync_dirs = set()
+                resolver = _CTModelResolver(offline=(a.offline or a.dry_run))
+                if not resolver.offline and records:
+                    distinct_models = [r[5].get('model') or '' for r, _ in records]
+                    resolver.pre_resolve(distinct_models)
+                video_dirs, mp4_destinations = _ct_prepare_video_layout(
+                    a, selected_clips, clip_groups, clips, progress, ffmpeg_tools_early)
+                diagnostics = []
                 if a.verbose:
                     for warning in video_warnings:
                         progress.message('    WARNING: ' + warning)
-                    for lin,logical,reason in damaged_history:
+                    for lin, logical, reason in damaged_history:
                         progress.message(f'    ERROR: invalid history record lineage={lin} '
-                                         f'logical_time={logical}: {reason}',error=True)
-                for i, (row, output_kind) in enumerate(records, 1):
-                    unix_us, lineage, logical, ts_kind, blob, h = row
-                    try:
-                        stamp = _ct_dt_from_epoch_us(unix_us, a.utc)
-                        stem = a.filename_prefix + '_' + stamp.strftime('%Y%m%d_%H%M%S_%f')
-                        record_key = {
-                            'database_name': a.database.name,
-                            'lineage': lineage,
-                            'logical_time': logical,
-                            'wall_clock_raw': h['wall_clock'],
-                            'seed': h['seed'],
-                        }
-                        tensor = index.get((lineage, logical))
-                        if tensor is None:
-                            raise CTError('generated-image record has no linked tensor')
-                        if isinstance(tensor, Exception):
-                            raise tensor
-                        tensor_id, width, height = tensor
-                        prompt, recovered = _ct_missing_prompt_recovery(conn, h)
-                        meta = _ct_history_metadata(h, prompt, h['negative_text_prompt'] or '',
-                                                    recovered_prompt=recovered)
-                        cid = h['clip_id']
-                        clip = clips[cid] if cid != -1 else None
-                        if clip is not None:
-                            if (width, height) != (clip['width'], clip['height']):
-                                raise CTError('video frame dimensions do not match parent clip')
-                            # These describe DIFFERENT things in Draw Things:
-                            # the generation-setting num_frames vs. the stored
-                            # parent clip's actual frame count. In particular,
-                            # complete 297-frame clips may carry num_frames=304.
-                            # Frame indexes and bounds are already enforced by
-                            # _ct_preflight_video, and source numFrames is kept
-                            # unmodified in DT metadata and raw FlatBuffers.
-                            resolution = resolver.resolve(str(meta.get('model') or ''))
-                            workflow, api, notes = _ct_video_workflow(
-                                meta, clip, h['index_in_a_clip'], resolution=resolution,
-                                reconstruct=(output_kind == 'workflow' or h['index_in_a_clip'] == 0))
-                        else:
-                            resolution = resolver.resolve(str(meta.get('model') or ''))
-                            workflow, api, notes, architecture_status, architecture_family = _ct_architecture_graph(
-                                meta, (width, height), resolution)
-                        # Classify the *actual* generated graph, not merely the
-                        # architecture label: unknown or unsupported video
-                        # models generate informational Note-only PNGs.
-                        video_workflow_kind = None
-                        if (clip is not None and h['index_in_a_clip'] == 0
-                                and output_kind in ('workflow', 'frame')):
-                            node_types = {n.get('type') for n in workflow.get('nodes', [])}
-                            video_workflow_kind = ('connected' if {'SaveVideo', 'CreateVideo'} <= node_types
-                                                   and bool(workflow.get('links')) else 'informational')
-                        _ct_add_family_to_note(workflow, meta, resolution)
-                        # Workflow layout polishing runs after the sampling graph
-                        # is selected and before workflow fingerprint / PNG write.
-                        workflow, api = _ct_polish_workflow(
-                            workflow, api, architecture_aware=(clip is None))
-                        workflow, api = _ct_apply_filename_prefix(workflow, api, a.filename_prefix)
-                        if notes:
-                            noticed += 1
-                        provenance = {
-                            'source': 'Draw Things SQLite project history',
-                            **record_key,
-                            'wall_clock_unit': ts_kind,
-                            'wall_clock_unix_microseconds': unix_us,
-                            'wall_clock_utc': _ct_dt_from_epoch_us(unix_us, True).isoformat(),
-                            'filename_timezone': 'UTC' if a.utc else 'system local time',
-                            'tensor_id': tensor_id,
-                            'recovered_prompt': recovered,
-                            'image_encoding': f'PNG {a.bit_depth}-bit RGB; normalized FPZIP float -> nearest uint{a.bit_depth}',
-                            'ckpt_to_safetensors': False,
-                            'png_filter': a.png_filter,
-                            'png_compression_level': a.compression_level,
-                            'metadata_origin': 'reconstructed from database, not original Draw Things PNG XMP',
-                            'workflow_engine': ('ComfyThings video architecture registry' if clip is not None
-                                                else 'Draw Things to ComfyUI converter v' + VERSION),
-                            'workflow_policy': (_CT_WORKFLOW_LAYOUT_REVISION + '-video' if clip is not None else _CT_WORKFLOW_LAYOUT_REVISION),
-                            'workflow_fingerprint': hashlib.sha256(
-                                (json_text(workflow) + '\0' + json_text(api)).encode('utf-8')
-                            ).hexdigest(),
-                        }
-                        if clip is None:
-                            if (lineage, logical) in editing_append_resolved:
-                                # Record the exact rule used for a recovered association.
-                                
-                                provenance['tensor_association'] = (
-                                    'strict_immediate_append_successor')
-                            if (lineage, logical) in placeholder_resolved:
-                                # Stable recovery classification supports
-                                # fully verified, byte-unchanged resumption.
-                                provenance['tensor_association'] = (
-                                    'empty_id_slot0_shared_later_nongenerated_references'
-                                    if (lineage, logical) in shared_placeholder_resolved
-                                    else 'experimental_empty_id_slot0_unique_slot1_requires_visual_confirmation')
-                            provenance.update({
-                                'workflow_status': architecture_status,
-                                'workflow_family': architecture_family,
-                                'model_identification': resolution['status'],
-                                'model_family_source': resolution['source'],
-                                'model_family_label': resolution['family_label'],
-                            })
-                        if clip is not None:
-                            frame_index = h['index_in_a_clip']
-                            provenance.update({
-                                'content_type': 'video_workflow' if output_kind == 'workflow' else 'video_frame',
-                                'clip_id': cid,
-                                'frame_index': frame_index,
-                                'frame_number': frame_index + 1,
-                                'frame_count': clip['count'],
-                                'clip_fps': clip['fps'],
-                                'clip_width': clip['width'],
-                                'clip_height': clip['height'],
-                                'clip_audio_tensor_id': clip['audio_id'],
-                                'clip_start_wall_clock_us': clip_groups[cid][0][0],
-                                'video_workflow_status': ('connected_architecture_graph'
-                                                          if video_workflow_kind == 'connected'
-                                                          else 'informational_only'),
-                                'model_identification': resolution['status'],
-                                'model_family_source': resolution['source'],
-                                'model_family_label': resolution['family_label'],
-                            })
-                            base_stamp = a.filename_prefix + '_' + _ct_dt_from_epoch_us(
-                                clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f')
-                            frame_stem = '%s_%06d' % (base_stamp, frame_index + 1)
-                            target_dir = video_dirs[cid]
-                            if output_kind == 'workflow':
-                                candidate = target_dir / (target_dir.name + '_workflow.png')
-                                claimed.add(candidate)
-                                exists = candidate.exists()
-                                if exists:
-                                    old = _ct_provenance_in_file(candidate)
-                                    if old is None or any(old.get(k) != v for k, v in record_key.items()):
-                                        raise CTError('unrelated file occupies video workflow destination: '+str(candidate))
+                                         f'logical_time={logical}: {reason}', error=True)
+                pending_parallel = []
+                use_parallel = (a.jobs > 1 and not a.dry_run and len(records) > 1)
+                pool = (_CT_ProcessPoolExecutor(max_workers=a.jobs,
+                                                 initializer=_ct_worker_init,
+                                                 initargs=(str(a.database.resolve()),))
+                        if use_parallel else None)
+                try:
+                    for i, (row, output_kind) in enumerate(records, 1):
+                        unix_us, lineage, logical, ts_kind, blob, _light_h = row
+                        try:
+                            # Lazily decode the full 115-field dict only for exported records.
+                            h = CTFlatTable(blob).dump()
+                            stamp = _ct_dt_from_epoch_us(unix_us, a.utc)
+                            stem = a.filename_prefix + '_' + stamp.strftime('%Y%m%d_%H%M%S_%f')
+                            record_key = {
+                                'database_name': a.database.name,
+                                'lineage': lineage,
+                                'logical_time': logical,
+                                'wall_clock_raw': h['wall_clock'],
+                                'seed': h['seed'],
+                            }
+                            tensor = index.get((lineage, logical))
+                            if tensor is None:
+                                raise CTError('generated-image record has no linked tensor')
+                            if isinstance(tensor, Exception):
+                                raise tensor
+                            tensor_id, width, height = tensor
+                            prompt, recovered = _ct_missing_prompt_recovery(conn, h, cache=text_cache)
+                            meta = _ct_history_metadata(h, prompt, h['negative_text_prompt'] or '',
+                                                        recovered_prompt=recovered)
+                            cid = h['clip_id']
+                            clip = clips[cid] if cid != -1 else None
+                            if clip is not None:
+                                if (width, height) != (clip['width'], clip['height']):
+                                    raise CTError('video frame dimensions do not match parent clip')
+                                resolution = resolver.resolve(str(meta.get('model') or ''))
+                                workflow, api, notes = _ct_video_workflow(
+                                    meta, clip, h['index_in_a_clip'], resolution=resolution,
+                                    reconstruct=(output_kind == 'workflow' or h['index_in_a_clip'] == 0))
                             else:
-                                candidate = target_dir / (frame_stem + '.png')
-                                if candidate in claimed:
-                                    raise CTError('duplicate video frame filename: '+str(candidate))
-                                claimed.add(candidate)
-                                exists = candidate.exists()
-                                if exists:
-                                    old = _ct_provenance_in_file(candidate)
-                                    if old is None or any(old.get(k) != v for k, v in record_key.items()):
-                                        raise CTError('unrelated file occupies video frame destination: '+str(candidate))
-                        else:
-                            candidate, exists = _ct_choose_path(a.output_dir, stem, record_key, claimed)
-                        shown = (candidate.relative_to(a.output_dir) if clip is not None
-                                 else candidate.name)
-                        label = f'[{i:03}/{len(records)}] seed={h["seed"]} {width}x{height} -> {shown}'
-                        if recovered:
-                            label += ' [prompt recovered]'
-                        if ts_kind != 'microseconds':
-                            label += ' [legacy-seconds history timestamp]'
-                        progress.show(f'seed {h["seed"]}: checking')
-                        repair = False
-                        metadata_refresh = False
-                        if exists and not a.dry_run:
-                            old = _ct_provenance_in_file(candidate) or {}
-                            if (resolution['source'] == 'Civitai lookup' and
-                                    resolution['status'] in ('error','ambiguous','unknown') and
-                                    _ct_resume_previous_civitai_export(
-                                        candidate,old,provenance,(width,height),
-                                        a.bit_depth,meta,clip)):
-                                if lines:
-                                    print(label + ' [previously exported; verified; prior Civitai result retained]')
-                                skipped += 1
-                                if video_workflow_kind:
-                                    video_workflows_by_clip[cid] = video_workflow_kind
-                                progress.advance('reused',f'seed {h["seed"]}: verified')
-                                continue
-                            _ct_check_settings(old, provenance)
-                            try:
-                                # Always deeply validate existing files on resume, even
-                                # without --verify; a valid provenance header is not enough.
-                                _ct_validate_export(candidate, provenance, (width, height),
-                                                    a.bit_depth, meta, workflow, api, deep_pixels=True,
-                                                    clip_info=clip)
-                            except Exception as exc:
-                                repair = True
-                                metadata_refresh = _ct_is_workflow_metadata_refresh(
-                                    candidate, old, provenance, (width, height),
-                                    a.bit_depth, meta, clip, blob)
-                                if metadata_refresh:
-                                    progress.message(
-                                        '    Updating outdated ComfyUI workflow metadata '
-                                        '(existing PNG pixels and source verified)', error=False)
+                                resolution = resolver.resolve(str(meta.get('model') or ''))
+                                workflow, api, notes, architecture_status, architecture_family = _ct_architecture_graph(
+                                    meta, (width, height), resolution)
+                            video_workflow_kind = None
+                            if (clip is not None and h['index_in_a_clip'] == 0
+                                    and output_kind in ('workflow', 'frame')):
+                                video_workflow_kind = ('connected' if _ct_is_connected_video_graph(workflow)
+                                                       else 'informational')
+                            _ct_add_family_to_note(workflow, meta, resolution)
+                            workflow, api = _ct_polish_workflow(
+                                workflow, api, architecture_aware=(clip is None))
+                            workflow, api = _ct_apply_filename_prefix(workflow, api, a.filename_prefix)
+                            if (clip is not None and h['index_in_a_clip'] == 0
+                                    and cid not in cached_video_workflows):
+                                try:
+                                    wf_payload = _ct_video_metadata_payload(workflow, api)
+                                    wf_payload.update(_ct_video_source_from_database(
+                                        meta, clip, blob, a.database.name, h, resolution))
+                                    cached_video_workflows[cid] = (wf_payload, video_workflow_kind)
+                                except Exception:
+                                    pass
+                            if notes:
+                                noticed += 1
+                            provenance = {
+                                'source': 'Draw Things SQLite project history',
+                                **record_key,
+                                'wall_clock_unit': ts_kind,
+                                'wall_clock_unix_microseconds': unix_us,
+                                'wall_clock_utc': _ct_dt_from_epoch_us(unix_us, True).isoformat(),
+                                'filename_timezone': 'UTC' if a.utc else 'system local time',
+                                'tensor_id': tensor_id,
+                                'recovered_prompt': recovered,
+                                'image_encoding': f'PNG {a.bit_depth}-bit RGB; normalized FPZIP float -> nearest uint{a.bit_depth}',
+                                'ckpt_to_safetensors': False,
+                                'png_filter': a.png_filter,
+                                'png_compression_level': a.compression_level,
+                                'metadata_origin': 'reconstructed from database, not original Draw Things PNG XMP',
+                                'workflow_engine': ('ComfyThings video architecture registry' if clip is not None
+                                                    else 'Draw Things to ComfyUI converter v' + VERSION),
+                                'workflow_policy': (_CT_WORKFLOW_LAYOUT_REVISION + '-video' if clip is not None else _CT_WORKFLOW_LAYOUT_REVISION),
+                                'workflow_fingerprint': hashlib.sha256(
+                                    (json_text(workflow) + '\0' + json_text(api)).encode('utf-8')
+                                ).hexdigest(),
+                            }
+                            if clip is None:
+                                if (lineage, logical) in editing_append_resolved:
+                                    provenance['tensor_association'] = 'strict_immediate_append_successor'
+                                if (lineage, logical) in placeholder_resolved:
+                                    provenance['tensor_association'] = (
+                                        'empty_id_slot0_shared_later_nongenerated_references'
+                                        if (lineage, logical) in shared_placeholder_resolved
+                                        else 'experimental_empty_id_slot0_unique_slot1_requires_visual_confirmation')
+                                provenance.update({
+                                    'workflow_status': architecture_status,
+                                    'workflow_family': architecture_family,
+                                    'model_identification': resolution['status'],
+                                    'model_family_source': resolution['source'],
+                                    'model_family_label': resolution['family_label'],
+                                })
+                            if clip is not None:
+                                frame_index = h['index_in_a_clip']
+                                provenance.update({
+                                    'content_type': 'video_workflow' if output_kind == 'workflow' else 'video_frame',
+                                    'clip_id': cid,
+                                    'frame_index': frame_index,
+                                    'frame_number': frame_index + 1,
+                                    'frame_count': clip['count'],
+                                    'clip_fps': clip['fps'],
+                                    'clip_width': clip['width'],
+                                    'clip_height': clip['height'],
+                                    'clip_audio_tensor_id': clip['audio_id'],
+                                    'clip_start_wall_clock_us': clip_groups[cid][0][0],
+                                    'video_workflow_status': ('connected_architecture_graph'
+                                                              if video_workflow_kind == 'connected'
+                                                              else 'informational_only'),
+                                    'model_identification': resolution['status'],
+                                    'model_family_source': resolution['source'],
+                                    'model_family_label': resolution['family_label'],
+                                })
+                                base_stamp = a.filename_prefix + '_' + _ct_dt_from_epoch_us(
+                                    clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f')
+                                frame_stem = '%s_%06d' % (base_stamp, frame_index + 1)
+                                target_dir = video_dirs[cid]
+                                if output_kind == 'workflow':
+                                    candidate = target_dir / (target_dir.name + '_workflow.png')
+                                    claimed.add(candidate)
+                                    if candidate.is_symlink():
+                                        raise CTError('refusing to follow symlink video workflow destination: ' + str(candidate))
+                                    exists = candidate.exists()
+                                    if exists:
+                                        old = _ct_provenance_in_file(candidate)
+                                        if not _ct_record_key_matches(old, record_key):
+                                            raise CTError('unrelated file occupies video workflow destination: ' + str(candidate))
                                 else:
-                                    progress.message(
-                                        '    WARNING: previous CT export failed validation '
-                                        'and will be repaired: ' + str(exc), error=True)
+                                    candidate = target_dir / (frame_stem + '.png')
+                                    if candidate in claimed:
+                                        raise CTError('duplicate video frame filename: ' + str(candidate))
+                                    claimed.add(candidate)
+                                    if candidate.is_symlink():
+                                        raise CTError('refusing to follow symlink video frame destination: ' + str(candidate))
+                                    exists = candidate.exists()
+                                    if exists:
+                                        old = _ct_provenance_in_file(candidate)
+                                        if not _ct_record_key_matches(old, record_key):
+                                            raise CTError('unrelated file occupies video frame destination: ' + str(candidate))
                             else:
-                                if lines:
-                                    print(label + ' [previously exported; verified]')
-                                    if a.verbose and notes:
-                                        progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
-                                skipped += 1
+                                candidate, exists = _ct_choose_path(
+                                    a.output_dir, stem, record_key, claimed, foreign_cache=foreign_cache)
+                            shown = (candidate.relative_to(a.output_dir) if clip is not None
+                                     else candidate.name)
+                            label = f'[{i:03}/{len(records)}] seed={h["seed"]} {width}x{height} -> {shown}'
+                            if recovered:
+                                label += ' [prompt recovered]'
+                            if ts_kind != 'microseconds':
+                                label += ' [legacy-seconds history timestamp]'
+                            progress.show(f'seed {h["seed"]}: checking')
+                            repair = False
+                            metadata_refresh = False
+                            if exists and not a.dry_run:
+                                old = _ct_provenance_in_file(candidate) or {}
+                                if (resolution['source'] == 'Civitai lookup' and
+                                        resolution['status'] in ('error', 'ambiguous', 'unknown') and
+                                        _ct_resume_previous_civitai_export(
+                                            candidate, old, provenance, (width, height),
+                                            a.bit_depth, meta, clip, history_blob=blob)):
+                                    if lines:
+                                        print(label + ' [previously exported; verified; prior Civitai result retained]')
+                                    skipped += 1
+                                    if video_workflow_kind:
+                                        video_workflows_by_clip[cid] = video_workflow_kind
+                                    if output_kind == 'frame':
+                                        trusted_frames.add(candidate)
+                                    progress.advance('reused', f'seed {h["seed"]}: verified')
+                                    continue
+                                _ct_check_settings(old, provenance)
+                                prev_scan = None
+                                try:
+                                    prev_scan = _ct_validate_export(
+                                        candidate, provenance, (width, height),
+                                        a.bit_depth, meta, workflow, api, deep_pixels=True,
+                                        clip_info=clip, history_blob=blob)
+                                except Exception as exc:
+                                    repair = True
+                                    metadata_refresh = _ct_is_workflow_metadata_refresh(
+                                        candidate, old, provenance, (width, height),
+                                        a.bit_depth, meta, clip, blob, scan=prev_scan)
+                                    if metadata_refresh:
+                                        progress.message(
+                                            '    Updating outdated ComfyUI workflow metadata '
+                                            '(existing PNG pixels and source verified)', error=False)
+                                    else:
+                                        progress.message(
+                                            '    WARNING: previous CT export failed validation '
+                                            'and will be repaired: ' + str(exc), error=True)
+                                else:
+                                    if lines:
+                                        print(label + ' [previously exported; verified]')
+                                        if a.verbose and notes:
+                                            progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
+                                    skipped += 1
+                                    if video_workflow_kind:
+                                        video_workflows_by_clip[cid] = video_workflow_kind
+                                    if output_kind == 'frame':
+                                        trusted_frames.add(candidate)
+                                    progress.advance('reused', f'seed {h["seed"]}: verified')
+                                    continue
+                            if lines:
+                                print(label + (' [preview]' if a.dry_run else ' [repair]' if repair else ''))
+                            if a.dry_run:
+                                if a.verbose and notes:
+                                    progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
+                                exported += 1
                                 if video_workflow_kind:
                                     video_workflows_by_clip[cid] = video_workflow_kind
-                                progress.advance('reused', f'seed {h["seed"]}: verified')
+                                if output_kind == 'workflow':
+                                    workflows_exported += 1
+                                elif output_kind == 'frame':
+                                    frames_exported += 1
+                                    videos_exported.add(cid)
+                                else:
+                                    images_exported += 1
+                                progress.advance('saved', f'seed {h["seed"]}: planned')
                                 continue
-                        if lines:
-                            print(label + (' [preview]' if a.dry_run else ' [repair]' if repair else ''))
-                        if a.dry_run:
-                            if a.verbose and notes:
-                                progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
+                            if clip is not None:
+                                candidate.parent.mkdir(parents=True, exist_ok=True)
+                            stage_dir = candidate.parent
+                            fd, raw_temp = tempfile.mkstemp(prefix='.comfythings-',
+                                                            suffix='.ctpart', dir=str(stage_dir))
+                            temp = _ct_Path(raw_temp)
+                            set_bt = (_ct_sys.platform == 'darwin' and not a.no_set_birthtime)
+                            if pool is not None:
+                                _ct_os.close(fd)
+                                job = (str(temp), tensor_id, width, height, meta, workflow, api, blob,
+                                       provenance, a.bit_depth, a.png_filter, a.compression_level,
+                                       clip, a.verify, unix_us, set_bt)
+                                fut = pool.submit(_ct_worker_render_png, job)
+                                pending_parallel.append((fut, temp, candidate, repair, metadata_refresh,
+                                                         record_key, h['seed'], output_kind, cid,
+                                                         video_workflow_kind, notes, lineage, logical))
+                                if len(pending_parallel) >= a.jobs * 2:
+                                    item = pending_parallel.pop(0)
+                                    _p_fut, _p_temp, _p_cand, _p_rep, _p_mref, _p_rkey, _p_seed, _p_okind, _p_cid, _p_vwk, _p_notes, _p_lin, _p_log = item
+                                    res = _p_fut.result()
+                                    if not res['ok']:
+                                        failed += 1
+                                        diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', res['error']))
+                                        if a.verbose:
+                                            progress.message(f'    ERROR: {res["error"]}', error=True)
+                                        progress.advance('error', 'Failed image')
+                                    else:
+                                        if res['timestamp_warning']:
+                                            progress.message('    WARNING: timestamp update failed: ' + res['timestamp_warning'], error=True)
+                                        try:
+                                            if _p_rep:
+                                                cur = _ct_provenance_in_file(_p_cand) or {}
+                                                if not _ct_record_key_matches(cur, _p_rkey):
+                                                    raise CTError('damaged export changed during repair; refusing replacement')
+                                            _ct_publish_temp(_p_temp, _p_cand, repair=_p_rep, sync_dirs=sync_dirs)
+                                            exported += 1
+                                            if _p_vwk:
+                                                video_workflows_by_clip[_p_cid] = _p_vwk
+                                            if _p_okind == 'workflow':
+                                                workflows_exported += 1
+                                            elif _p_okind == 'frame':
+                                                frames_exported += 1
+                                                videos_exported.add(_p_cid)
+                                                trusted_frames.add(_p_cand)
+                                            else:
+                                                images_exported += 1
+                                            if _p_rep:
+                                                if _p_mref:
+                                                    refreshed += 1
+                                                else:
+                                                    repaired += 1
+                                            if a.verbose and _p_notes:
+                                                progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in _p_notes))
+                                            progress.advance('saved', f'seed {_p_seed}: exported')
+                                        except Exception as pub_exc:
+                                            _p_temp.unlink(missing_ok=True)
+                                            failed += 1
+                                            diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', str(pub_exc)))
+                                            if a.verbose:
+                                                progress.message(f'    ERROR: {pub_exc}', error=True)
+                                            progress.advance('error', 'Failed image')
+                                continue
+                            try:
+                                progress.show(f'seed {h["seed"]}: decoding / compressing')
+                                _ct_write_rgb_png(temp, _ct_decode_pixels(conn, tensor_id, width, height),
+                                                  meta, workflow, api, blob, provenance, a.bit_depth,
+                                                  a.png_filter, a.compression_level, output_fd=fd,
+                                                  clip_info=clip, sync_file=False, assume_finite=True)
+                                fd = None
+                                progress.show(f'seed {h["seed"]}: validating')
+                                _ct_validate_export(temp, provenance, (width, height), a.bit_depth,
+                                                    meta, workflow, api, deep_pixels=a.verify,
+                                                    clip_info=clip, history_blob=blob)
+                                if repair:
+                                    current = _ct_provenance_in_file(candidate) or {}
+                                    if not _ct_record_key_matches(current, record_key):
+                                        raise CTError('damaged export changed during repair; refusing replacement')
+                                try:
+                                    _ct_set_created_time(temp, unix_us, set_birthtime=set_bt)
+                                except OSError as exc:
+                                    progress.message('    WARNING: timestamp update failed: ' + str(exc), error=True)
+                                _ct_publish_temp(temp, candidate, repair=repair, sync_dirs=sync_dirs)
+                            finally:
+                                if fd is not None:
+                                    try:
+                                        _ct_os.close(fd)
+                                    except OSError:
+                                        pass
+                                try:
+                                    temp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
                             exported += 1
                             if video_workflow_kind:
                                 video_workflows_by_clip[cid] = video_workflow_kind
@@ -8258,139 +7887,128 @@ def ct_main(argv=None):
                             elif output_kind == 'frame':
                                 frames_exported += 1
                                 videos_exported.add(cid)
+                                trusted_frames.add(candidate)
                             else:
                                 images_exported += 1
-                            progress.advance('saved', f'seed {h["seed"]}: planned')
-                            continue
-                        if clip is not None:
-                            candidate.parent.mkdir(parents=True, exist_ok=True)
-                        fd, raw_temp = tempfile.mkstemp(prefix='.comfythings-',
-                                                         suffix='.ctpart', dir=str(a.output_dir))
-                        temp = _ct_Path(raw_temp)
-                        try:
-                            # Exclusive mkstemp reserves this process's temporary
-                            # pathname; the exporter writes only via its owned fd.
-                            progress.show(f'seed {h["seed"]}: decoding / compressing')
-                            _ct_write_rgb_png(temp, _ct_decode_pixels(conn, tensor_id, width, height),
-                                              meta, workflow, api, blob, provenance, a.bit_depth,
-                                              a.png_filter, a.compression_level, output_fd=fd,
-                                              clip_info=clip)
-                            fd = None  # _ct_write_rgb_png owns and closes it
-                            # At minimum check CRCs and complete source metadata before
-                            # making the destination filename visible to other programs.
-                            progress.show(f'seed {h["seed"]}: validating')
-                            _ct_validate_export(temp, provenance, (width, height), a.bit_depth,
-                                                meta, workflow, api, deep_pixels=a.verify,
-                                                clip_info=clip)
                             if repair:
-                                # Avoid ever replacing a different file even if somebody
-                                # manipulated the directory outside our CT lock.
-                                current = _ct_provenance_in_file(candidate) or {}
-                                if not all(current.get(k) == v for k, v in record_key.items()):
-                                    raise CTError('damaged export changed during repair; refusing replacement')
-                            # Verify the bytes first; file reads during verification
-                            # may advance the Windows Accessed date. Set all source
-                            # timestamps on the verified temp file immediately before
-                            # publishing it to the final path.
-                            try:
-                                _ct_set_created_time(temp, unix_us, set_birthtime=(
-                                    _ct_sys.platform == 'darwin' and not a.no_set_birthtime))
-                            except OSError as exc:
-                                progress.message('    WARNING: timestamp update failed: ' + str(exc),
-                                                 error=True)
-                            _ct_publish_temp(temp, candidate, repair=repair)
-                        finally:
-                            if fd is not None:
-                                # fdopen closes the descriptor even if PNG
-                                # encoding raises; avoid masking that error.
-                                try:
-                                    _ct_os.close(fd)
-                                except OSError:
-                                    pass
-                            try:
-                                temp.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                        exported += 1
-                        if video_workflow_kind:
-                            video_workflows_by_clip[cid] = video_workflow_kind
-                        if output_kind == 'workflow':
-                            workflows_exported += 1
-                        elif output_kind == 'frame':
-                            frames_exported += 1
-                            videos_exported.add(cid)
+                                if metadata_refresh:
+                                    refreshed += 1
+                                else:
+                                    repaired += 1
+                            if a.verbose and notes:
+                                progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
+                            progress.advance('saved', f'seed {h["seed"]}: exported')
+                        except Exception as exc:
+                            failed += 1
+                            diagnostics.append((f'Image lineage={lineage} logical_time={logical}', str(exc)))
+                            if a.verbose:
+                                progress.message(f'    ERROR: {exc}', error=True)
+                            progress.advance('error', 'Failed image')
+                    # Drain any remaining parallel worker futures in deterministic order.
+                    for item in pending_parallel:
+                        _p_fut, _p_temp, _p_cand, _p_rep, _p_mref, _p_rkey, _p_seed, _p_okind, _p_cid, _p_vwk, _p_notes, _p_lin, _p_log = item
+                        res = _p_fut.result()
+                        if not res['ok']:
+                            failed += 1
+                            diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', res['error']))
+                            if a.verbose:
+                                progress.message(f'    ERROR: {res["error"]}', error=True)
+                            progress.advance('error', 'Failed image')
                         else:
-                            images_exported += 1
-                        if repair:
-                            if metadata_refresh:
-                                refreshed += 1
-                            else:
-                                repaired += 1
-                        if a.verbose and notes:
-                            progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in notes))
-                        progress.advance('saved', f'seed {h["seed"]}: exported')
-                    except Exception as exc:
-                        failed += 1
-                        diagnostics.append((f'Image lineage={lineage} logical_time={logical}',str(exc)))
-                        if a.verbose:
-                            progress.message(f'    ERROR: {exc}', error=True)
-                        progress.advance('error', 'Failed image')
+                            if res['timestamp_warning']:
+                                progress.message('    WARNING: timestamp update failed: ' + res['timestamp_warning'], error=True)
+                            try:
+                                if _p_rep:
+                                    cur = _ct_provenance_in_file(_p_cand) or {}
+                                    if not _ct_record_key_matches(cur, _p_rkey):
+                                        raise CTError('damaged export changed during repair; refusing replacement')
+                                _ct_publish_temp(_p_temp, _p_cand, repair=_p_rep, sync_dirs=sync_dirs)
+                                exported += 1
+                                if _p_vwk:
+                                    video_workflows_by_clip[_p_cid] = _p_vwk
+                                if _p_okind == 'workflow':
+                                    workflows_exported += 1
+                                elif _p_okind == 'frame':
+                                    frames_exported += 1
+                                    videos_exported.add(_p_cid)
+                                    trusted_frames.add(_p_cand)
+                                else:
+                                    images_exported += 1
+                                if _p_rep:
+                                    if _p_mref:
+                                        refreshed += 1
+                                    else:
+                                        repaired += 1
+                                if a.verbose and _p_notes:
+                                    progress.message('    Workflow notes: ' + '; '.join(_ct_explain_note(n) for n in _p_notes))
+                                progress.advance('saved', f'seed {_p_seed}: exported')
+                            except Exception as pub_exc:
+                                _p_temp.unlink(missing_ok=True)
+                                failed += 1
+                                diagnostics.append((f'Image lineage={_p_lin} logical_time={_p_log}', str(pub_exc)))
+                                if a.verbose:
+                                    progress.message(f'    ERROR: {pub_exc}', error=True)
+                                progress.advance('error', 'Failed image')
+                finally:
+                    if pool is not None:
+                        pool.shutdown(wait=True, cancel_futures=True)
+                    resolver.save_cache()
+                for d in sync_dirs:
+                    _ct_sync_dir(d)
                 progress.finish()
-                # An audio tensor belongs to an entire clip, not to an individual
-                # frame. Process each selected clip once, even when all PNG frames
-                # were previously exported and verified. --limit may select only
-                # part of a clip; the soundtrack remains the whole clip's audio.
-                audio_stats={'saved':0,'repaired':0,'verified':0,'planned':0,
-                             'no-audio':0,'failed':0}
+                audio_stats = {'saved': 0, 'repaired': 0, 'verified': 0, 'planned': 0,
+                               'no-audio': 0, 'failed': 0}
                 if a.export_audio:
                     for cid in sorted(selected_clips):
-                        clip=clips[cid]
+                        clip = clips[cid]
                         try:
-                            state=_ct_export_audio(conn,clip,video_dirs[cid],a.database.name,
-                                clip_groups[cid][0][0],dry_run=a.dry_run,
-                                no_birthtime=a.no_set_birthtime)
-                            audio_stats[state]+=1
+                            state = _ct_export_audio(conn, clip, video_dirs[cid], a.database.name,
+                                                     clip_groups[cid][0][0], dry_run=a.dry_run,
+                                                     no_birthtime=a.no_set_birthtime)
+                            audio_stats[state] += 1
                             if a.verbose:
                                 print(f'    Clip {cid}: audio {state} '
                                       f'({video_dirs[cid].relative_to(a.output_dir)}/{video_dirs[cid].name}.wav)')
                         except Exception as exc:
-                            audio_stats['failed']+=1
-                            diagnostics.append((f'Clip {cid} audio',str(exc)))
+                            audio_stats['failed'] += 1
+                            diagnostics.append((f'Clip {cid} audio', str(exc)))
                             if a.verbose:
-                                print(f'    ERROR: clip {cid} audio extraction: {exc}',file=_ct_sys.stderr)
+                                print(f'    ERROR: clip {cid} audio extraction: {exc}', file=_ct_sys.stderr)
                 mp4_stats = {'saved': 0, 'verified': 0, 'planned': 0, 'failed': 0}
                 if a.export_mp4:
                     ffmpeg_tools = ffmpeg_tools_early
-                    clip_ids=sorted(selected_clips)
-                    video_status=_CTVideoStatus(enabled=not (a.no_progress or a.verbose))
+                    clip_ids = sorted(selected_clips)
+                    video_status = _CTVideoStatus(enabled=not (a.no_progress or a.verbose))
                     if clip_ids and not a.verbose:
-                        print(f'Video export: {len(clip_ids)} clip(s)',flush=True)
-                        print(flush=True)  # Keep the live clip progress on its own line.
-                    for ordinal, cid in enumerate(clip_ids,1):
+                        print(f'Video export: {len(clip_ids)} clip(s)', flush=True)
+                        print(flush=True)
+                    for ordinal, cid in enumerate(clip_ids, 1):
                         clip = clips[cid]
-                        video_status.begin(cid,ordinal,len(clip_ids),a.video_format) if not (a.no_progress or a.verbose) else None
+                        video_status.begin(cid, ordinal, len(clip_ids), a.video_format)
                         try:
                             if len(clip_groups[cid]) != clip['count']:
                                 raise CTError('clip %s: incomplete frame history (%s/%s); '
                                               'cannot produce a complete MP4' % (
                                                   cid, len(clip_groups[cid]), clip['count']))
-                            if a.export_frames and any(
+                            if not a.dry_run and a.export_frames and any(
                                     r[5]['clip_id'] == cid and
-                                    (video_dirs[cid] / (a.filename_prefix + '_' +
-                                     _ct_dt_from_epoch_us(clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f') +
-                                     '_%06d.png' % (r[5]['index_in_a_clip'] + 1))).exists() is False
+                                    not (video_dirs[cid] / (a.filename_prefix + '_' +
+                                         _ct_dt_from_epoch_us(clip_groups[cid][0][0], a.utc).strftime('%Y%m%d_%H%M%S_%f') +
+                                         '_%06d.png' % (r[5]['index_in_a_clip'] + 1))).exists()
                                     for r in clip_groups[cid]):
                                 raise CTError('clip %s: missing PNGs after frames export; MP4 skipped' % cid)
                             if a.verbose:
-                                print(f'    Clip {cid}: ' + ('planning video' if a.dry_run else 'checking/encoding video...'),flush=True)
-                            first_row = clip_groups[cid][0]
-                            workflow_metadata = _ct_clip_video_metadata(
-                                conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
-                            node_types = {node.get('type') for node in
-                                          json.loads(workflow_metadata['workflow'])['nodes']}
-                            video_workflows_by_clip[cid] = ('connected' if
-                                {'SaveVideo', 'CreateVideo'} <= node_types else 'informational')
-                            state = _ct_export_mp4(conn, index, clip, clip_groups[cid],
+                                print(f'    Clip {cid}: ' + ('planning video' if a.dry_run else 'checking/encoding video...'), flush=True)
+                            if cid in cached_video_workflows:
+                                workflow_metadata, vw_kind = cached_video_workflows[cid]
+                            else:
+                                first_row = clip_groups[cid][0]
+                                workflow_metadata = _ct_clip_video_metadata(
+                                    conn, first_row, clip, resolver, a.filename_prefix, a.database.name)
+                                vw_kind = ('connected' if _ct_is_connected_video_graph(
+                                    json.loads(workflow_metadata['workflow'])) else 'informational')
+                            state = _ct_export_mp4(
+                                conn, index, clip, clip_groups[cid],
                                 video_dirs[cid], a.database.name, a.utc, False,
                                 ffmpeg_tools=ffmpeg_tools, dry_run=a.dry_run,
                                 no_birthtime=a.no_set_birthtime,
@@ -8399,96 +8017,61 @@ def ct_main(argv=None):
                                 frame_source_dir=video_dirs[cid], video_format=a.video_format,
                                 video_quality=a.video_quality, filename_prefix=a.filename_prefix,
                                 video_status=video_status if not (a.no_progress or a.verbose) else None,
-                                workflow_metadata=workflow_metadata)
-                            if not a.dry_run and state in ('saved', 'verified'):
+                                workflow_metadata=workflow_metadata,
+                                verify=a.verify,
+                                trusted_frames=trusted_frames)
+                            if not a.dry_run and state == 'verified':
                                 dest = mp4_destinations[cid]
                                 metadata_status = _ct_video_remux_workflow(
-                                    dest, workflow_metadata, *ffmpeg_tools)
+                                    dest, workflow_metadata, *ffmpeg_tools,
+                                    no_birthtime=a.no_set_birthtime)
                                 if metadata_status in ('existing-workflow', 'existing-source'):
                                     raise CTError('video already has different workflow or source metadata; '
                                                   'refusing to replace it')
                                 if metadata_status in ('embedded', 'source-added', 'workflow-upgraded') and a.verbose:
                                     print('    Clip %s: embedded metadata into existing video without re-encoding' % cid)
+                            video_workflows_by_clip[cid] = vw_kind
                             mp4_stats[state] += 1
                             if a.verbose:
                                 print(f'    Clip {cid}: {a.video_format.upper()} {state}')
                         except Exception as exc:
                             mp4_stats['failed'] += 1
-                            diagnostics.append((f'Clip {cid} {a.video_format.upper()}',str(exc)))
+                            diagnostics.append((f'Clip {cid} {a.video_format.upper()}', str(exc)))
                             if a.verbose:
                                 print(f'    ERROR: clip {cid} video export: {exc}', file=_ct_sys.stderr)
                         finally:
                             video_status.stop()
-                print()
-                verb = 'planned' if a.dry_run else 'exported'
-                if images_exported:
-                    print(f'Images {verb}: {images_exported}')
-                if workflows_exported:
-                    print(f'Video workflow PNGs {verb}: {workflows_exported}')
-                if video_workflows_by_clip:
-                    connected = sum(v == 'connected' for v in video_workflows_by_clip.values())
-                    informational = sum(v == 'informational' for v in video_workflows_by_clip.values())
-                    print(f'Video workflows represented: {len(video_workflows_by_clip)} clip(s)')
-                    print(f'    Connected generation graphs: {connected}')
-                    print(f'    Informational-only workflows: {informational}')
-                if frames_exported:
-                    print(f'Video frames {verb}: {frames_exported} '
-                          f'({len(videos_exported)} clip(s))')
-                audio_exported = audio_stats['planned'] if a.dry_run else (audio_stats['saved'] + audio_stats['repaired'])
-                if audio_exported:
-                    print(f'Audio files {verb}: {audio_exported}')
-                if mp4_stats['saved'] or mp4_stats['planned']:
-                    print(f'Video files {verb}: {mp4_stats["planned"] if a.dry_run else mp4_stats["saved"]}')
-                if mp4_stats['verified']:
-                    print(f'Previously exported MP4s reused: {mp4_stats["verified"]}')
-                already = skipped + audio_stats['verified']
-                if already:
-                    print(f'Previously exported files skipped: {already}')
-                if refreshed:
-                    print(f'Outdated workflow PNGs updated: {refreshed}')
-                fixed = repaired + audio_stats['repaired']
-                if fixed:
-                    print(f'Previous exports repaired after validation failure: {fixed}')
-                total_failed = failed + audio_stats['failed'] + mp4_stats['failed']
-                if total_failed:
-                    print(f'Errors: {total_failed}')
-                _ct_diagnostic_report(video_warnings if not a.images_only else [],
-                                      damaged_history,diagnostics,verbose=a.verbose)
-                if a.verbose:
-                    print(f'    MP4 details: {mp4_stats}')
-                    print(f'    PNG histories processed: {len(records)}')
-                    print(f'    PNGs {verb}: {exported} (workflow updates: {refreshed}; validation repairs: {repaired})')
-                    print(f'    PNGs verified/reused: {skipped}')
-                    print('    Audio details: ' + ', '.join(f'{name}={audio_stats[name]}'
-                          for name in ('saved','repaired','verified','planned','no-audio','failed')))
-                    if noticed:
-                        print(f'    Workflow notes embedded in {noticed} PNG(s)')
-                # Report the full destination after the export summary. A dry run
-                # must not imply that files were written or create the directory.
-                print()
-                if a.dry_run:
-                    print(f'Would export to: {a.output_dir.resolve()}')
-                else:
-                    print(f'Exported to: {a.output_dir.resolve()}')
+                resolver.save_cache()
+                stats = {
+                    'exported': exported, 'skipped': skipped, 'repaired': repaired,
+                    'refreshed': refreshed, 'failed': failed,
+                    'images_exported': images_exported, 'frames_exported': frames_exported,
+                    'workflows_exported': workflows_exported,
+                    'video_workflows_by_clip': video_workflows_by_clip,
+                    'videos_exported': videos_exported,
+                    'audio_stats': audio_stats, 'mp4_stats': mp4_stats,
+                    'records_total': len(records), 'noticed': noticed,
+                }
+                total_failed = _ct_print_summary(a, stats, video_warnings, damaged_history, diagnostics)
                 return 1 if total_failed else 0
         finally:
             conn.close()
     except KeyboardInterrupt:
-        if 'progress' in locals():
+        if progress is not None:
             progress.cancel()
-        if 'prep' in locals():
+        if prep is not None:
             prep.stop()
-        if 'video_status' in locals():
+        if video_status is not None:
             video_status.stop()
         print('\nComfyThings interrupted; completed PNGs remain safe. Rerun the same command to resume.',
               file=_ct_sys.stderr)
         return 130
     except Exception as exc:
-        if 'progress' in locals():
+        if progress is not None:
             progress.cancel()
-        if 'prep' in locals():
+        if prep is not None:
             prep.stop()
-        if 'video_status' in locals():
+        if video_status is not None:
             video_status.stop()
         print(f'ComfyThings ERROR: {exc}', file=_ct_sys.stderr)
         return 1
