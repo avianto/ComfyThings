@@ -137,11 +137,36 @@ Open Terminal and change to that folder:
 
     cd ~/ComfyThings
 
-Set up a Python environment and install the required packages:
+Run with uv:
+
+uv (https://docs.astral.sh/uv/) installs the required Python packages on the first run, so you
+do not need to create or activate a virtual environment. With Homebrew (https://brew.sh/) already
+installed, run:
+
+    brew install uv
+    chmod +x ComfyThings.py
+    ./ComfyThings.py --version
+
+To run ComfyThings from any folder, link it into a directory on your PATH:
+
+    mkdir -p ~/.local/bin
+    ln -s "$PWD/ComfyThings.py" ~/.local/bin/comfythings
+    comfythings --version
+
+If your shell cannot find comfythings, add ~/.local/bin to your PATH. Keep ComfyThings.py where
+it is, because the link points to it.
+
+In the examples below, replace python3 ComfyThings.py with comfythings.
+
+Run with a virtual environment:
+
+Without uv, set up a Python environment and install the required packages:
 
     python3 -m venv .venv
     source .venv/bin/activate
     python3 -m pip install -r requirements.txt
+
+Install FFmpeg and check the installation:
 
 If you'll export videos, install FFmpeg. With Homebrew (https://brew.sh/) already installed, run:
 
@@ -152,8 +177,8 @@ Confirm that ComfyThings starts:
     python3 ComfyThings.py --version
     python3 ComfyThings.py --help
 
-The first command should report v1.02. On later Terminal visits, return to the folder and run
-source .venv/bin/activate before using ComfyThings.
+The first command should report v1.02. If you use a virtual environment, on later
+Terminal visits return to the folder and run source .venv/bin/activate before using ComfyThings.
 
 Export your first project
 -------------------------
@@ -497,8 +522,9 @@ records. The separate project database is not required to load an embedded Comfy
 Troubleshooting and limitations
 -------------------------------
 
-python3 or a Python package is missing. Confirm Python is installed, activate .venv, and run
-python3 -m pip install -r requirements.txt from the folder containing requirements.txt.
+python3 or a Python package is missing. With uv, run comfythings or ./ComfyThings.py instead
+of python3 ComfyThings.py. With a virtual environment, confirm Python is installed, activate .venv,
+and run python3 -m pip install -r requirements.txt from the folder containing requirements.txt.
 
 ffmpeg or ffprobe is missing. Install FFmpeg (brew install ffmpeg) for video operations. An
 --images-only export does not require FFmpeg.
