@@ -6824,6 +6824,8 @@ def _ct_ffmpeg_encode_mp4(ffmpeg, temp, clip, rows, index, conn, png_pattern,
         cmd += ['-level', '3', '-slicecrc', '1']
     else:
         cmd += ['-preset', 'medium', '-crf', spec['crf']]
+    if spec['codec'] == 'hevc' and video_format in ('mp4', 'mov'):
+        cmd += ['-tag:v', 'hvc1']  # Apple players reject FFmpeg's default hev1 tag.
     cmd += ['-pix_fmt', spec['pixel']]
     if spec['padded']:
         cmd += ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2']

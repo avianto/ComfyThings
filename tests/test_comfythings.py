@@ -683,6 +683,18 @@ class TestEndToEndExport(unittest.TestCase):
         self.assertEqual(list(self.output.rglob("*.mp4")), [])
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+    def test_professional_video_uses_the_hevc_tag_apple_players_need(self):
+        _write_project(self.database, frames=6)
+        for container in ("mp4", "mov"):
+            with self.subTest(container=container):
+                self.output = self.root / container
+                self.export("--video-quality", "professional", "--video-format", container)
+                video = next(self.output.rglob("*." + container))
+                stream = next(stream for stream in ct._ct_ffprobe(video)["streams"]
+                              if stream["codec_type"] == "video")
+                self.assertEqual(stream["codec_tag_string"], "hvc1")
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
     def test_lossless_video_keeps_16_bits_when_8_bit_frames_are_exported(self):
         _write_project(self.database, frames=6)
         self.export("--videos-only", "--video-quality", "lossless", "--video-export-frames")
